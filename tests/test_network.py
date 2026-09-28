@@ -229,3 +229,14 @@ def test_the_lumped_child_validates_against_the_data_standard():
     from tcat_data import validate_model_spec
 
     assert validate_model_spec(network.lump_steps(_rung3(), 4, 5).document).ok
+
+
+def test_an_equilibrated_producer_is_lumpable_and_never_mergeable():
+    """Found on the notebook's rung 4: `merge(4, 5)` was proposed on a mechanism whose
+    S4 is equilibrated (no forward constant to keep), and the rewrite's renumbering
+    disagreed with the parser. That intermediate is `lump`'s case."""
+    doc = _rung3()
+    assert network.mergeable_pairs(doc) == []
+    assert network.lumpable_pairs(doc) == [(4, 5, "CO2*")]
+    with pytest.raises(ValueError, match="do not share an intermediate"):
+        network.merge_steps(doc, 4, 5)

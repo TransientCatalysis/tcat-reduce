@@ -289,6 +289,8 @@ def mergeable_pairs(document: dict) -> list[tuple[int, int, str]]:
         p, c = producers[0], consumers[0]
         if p is c or c["reversible"] or c["constraint"]:
             continue
+        if p["equilibrium_index"] is not None:
+            continue                      # an EQUILIBRATED producer is `lump`'s case, not merge's
         if p["products"][a] != 1 or c["reactants"][a] != 1:
             continue                      # a stoichiometry of 2 is a different limit
         if p["gas_reactant"] and c["gas_reactant"]:
