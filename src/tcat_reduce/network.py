@@ -1,0 +1,520 @@
+"""The editing layer: rewriting a model-spec's step network under a limit.
+
+The hub's declaration of `tcat-reduce` named this as the piece with no owner --
+"`model-spec` carries the step network as data but nothing manipulates it
+programmatically; a reduction must be able to rewrite a mechanism, not merely
+annotate one." This module is that layer. It takes a model-spec DOCUMENT and a
+move and returns a `Rewrite`: the child document, the one-line derivation, and
+the bookkeeping a warm start needs (which parent constants carry over under
+which names, which are gone, which are new).
+
+Three moves, each a LIMIT of the parent rather than an approximation of it --
+that is the Manifold Boundary property (Transtrum & Qiu 2014, 2016), and it is
+what makes the child comparable with the parent through the same fitter:
+
+    irreversible(i)   k_-i -> 0                        the step loses its reverse
+    equilibrate(i)    k_i, k_-i -> inf at fixed K_i    the step becomes an algebraic
+                                                       constraint; when it joins two
+                                                       adsorbates this IS species
+                                                       pooling (Radulescu et al. 2012)
+    merge(i, j)       k_j -> inf, X the intermediate    X is quasi-steady at zero and
+                      produced only by i, consumed      steps i and j become one
+                      only by irreversible j
+
+They are Maiwald et al. 2016's reduction classes for a mass-action network. The
+fourth ("remove the step", k_i -> 0 alone) is not a move here: the child would
+lose a route rather than a parameter, which is a different kind of claim.
+
+Sympy's role is DOCUMENTATION AND CERTIFICATION, not integration. For a
+quasi-equilibrated step it solves the equilibrium relations plus the site
+balance for the eliminated coverages and substitutes them into the slow steps,
+which is the Langmuir-Hinshelwood form a reader expects to see beside the
+constraint; the JAX integrator solves the same relations as a DAE, and a test
+checks the two agree. Nothing here imports the SDK or knows an artifact id:
+`derived_from` is the caller's to fill, because only the caller holds the
+parent's artifact reference.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from dataclasses import dataclass, field
+
+import sympy as sp
+
+from tcat_kinetics import mechanism as mech_mod
+
+MOVES = ("equilibrate", "irreversible", "merge")
+
+_NAME = re.compile(r"^(k|k_|K)(\d+)$")
+
+
+def constant_step(name: str) -> tuple[int, str] | None:
+    """`k3` -> (3, 'forward'); `k_3` -> (3, 'reverse'); `K3` -> (3, 'equilibrium')."""
+    m = _NAME.match(name)
+    if not m:
+        return None
+    kind = {"k": "forward", "k_": "reverse", "K": "equilibrium"}[m.group(1)]
+    return int(m.group(2)), kind
+
+
+@dataclass(frozen=True)
+class Rewrite:
+    """One reduction applied to one parent document.
+
+    `renamed` maps every parent constant that survives to its child name (most
+    map to themselves; after a merge the later steps renumber). `removed` are
+    parent names with no child counterpart; `added` are child names with no
+    parent counterpart. `n_removed` is the net parameter count the move costs,
+    which is the F-form gate's numerator degrees of freedom.
+    """
+
+    move: str
+    steps: tuple[int, ...]
+    document: dict
+    derivation: str
+    removed: tuple[str, ...]
+    added: tuple[str, ...]
+    renamed: dict[str, str]
+    #: sympy-rendered equilibrium relations of every equilibrated step in the
+    #: CHILD, and the eliminated coverages / slow-step rate laws where sympy
+    #: could solve them in closed form. Prose for the report; the DAE is the
+    #: machine form.
+    relations: tuple[str, ...] = ()
+    eliminated: dict[str, str] = field(default_factory=dict)
+    rate_law: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def n_removed(self) -> int:
+        return len(self.removed) - len(self.added)
+
+    def warm_start(self, parent_log10: dict[str, float]) -> dict[str, float]:
+        """The child's constants at the parent's optimum -- the embedding point.
+
+        A surviving constant keeps its value under its child name; an equilibrium
+        constant is the parent's log10 ratio. At this point the child reproduces
+        the parent's residual in the limit, which is what lets a refit measure
+        what the limit COSTS rather than where a cold multistart happened to land.
+        """
+        out = {child: float(parent_log10[parent]) for parent, child in self.renamed.items()}
+        for name in self.added:
+            step, kind = constant_step(name)
+            if kind == "equilibrium":
+                out[name] = float(parent_log10[f"k{step}"]) - float(parent_log10[f"k_{step}"])
+        return out
+
+
+# ------------------------------------------------------------------ helpers
+
+def _steps(document: dict) -> list[dict]:
+    return document["mechanism"]["steps"]
+
+
+def _step(document: dict, number: int) -> dict:
+    steps = _steps(document)
+    if not 1 <= number <= len(steps):
+        raise ValueError(f"step {number} does not exist; the mechanism has {len(steps)} steps")
+    return steps[number - 1]
+
+
+def _declared(document: dict) -> dict[str, dict]:
+    return {p["name"]: p for p in document.get("free_parameters", [])}
+
+
+def _strip_lineage(child: dict) -> None:
+    """Fields the CALLER owns. The parent's are wrong on the child, and leaving
+    them in place would make a child claim its grandparent's derivation."""
+    for key in ("derived_from", "derivation", "provenance"):
+        child.pop(key, None)
+    if "extensions" in child:
+        child["extensions"].pop("artifact_id", None)
+        if not child["extensions"]:
+            del child["extensions"]
+
+
+def _require_plain_reversible(step: dict, number: int, move: str) -> None:
+    if not step.get("reversible"):
+        raise ValueError(
+            f"{move}: step {number} ({step.get('name', step['equation'])!r}) is irreversible; "
+            "the move needs a reverse constant to take to its limit")
+    if step.get("constraint"):
+        raise ValueError(
+            f"{move}: step {number} ({step.get('name', step['equation'])!r}) already carries a "
+            f"{step['constraint']['kind']} constraint; its reverse is not a free constant")
+
+
+def _units_ratio(forward: str | None, reverse: str | None) -> str | None:
+    """`log10(1/(mol_frac s))` over `log10(1/s)` -> `log10(1/mol_frac)`.
+
+    Units are prose to the fitter but a reader checks them; a wrong unit on K
+    is the kind of error that survives review because nothing computes on it.
+    """
+    if not forward or not reverse:
+        return None
+    m_f = re.match(r"^log10\((.*)\)$", forward.strip())
+    m_r = re.match(r"^log10\((.*)\)$", reverse.strip())
+    if not (m_f and m_r):
+        return f"log10(({forward})/({reverse}))"
+    names = sorted(set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", m_f.group(1) + " " + m_r.group(1))))
+    symbols = {n: sp.Symbol(n, positive=True) for n in names}
+    try:
+        f = sp.sympify(re.sub(r"(?<=[A-Za-z_0-9)])\s+(?=[A-Za-z_(])", "*", m_f.group(1)), locals=symbols)
+        r = sp.sympify(re.sub(r"(?<=[A-Za-z_0-9)])\s+(?=[A-Za-z_(])", "*", m_r.group(1)), locals=symbols)
+    except (sp.SympifyError, SyntaxError, TypeError):
+        return f"log10(({forward})/({reverse}))"
+    return f"log10({sp.simplify(f / r)})"
+
+
+def _render_side(gas: str | None, counts: dict[str, int], sites: int) -> str:
+    tokens = []
+    if gas:
+        tokens.append(gas)
+    for name, n in counts.items():
+        tokens.append(f"{n} {name}" if n > 1 else name)
+    if sites:
+        tokens.append(f"{sites} *" if sites > 1 else "*")
+    return " + ".join(tokens)
+
+
+def _render_equation(gas_left, counts_left, sites_left, gas_right, counts_right, sites_right) -> str:
+    """The examples' canonical form: gas first, adsorbates in declaration order,
+    free sites last -- `CO* + O* -> CO2 + 2 *`."""
+    return f"{_render_side(gas_left, counts_left, sites_left)} -> {_render_side(gas_right, counts_right, sites_right)}"
+
+
+# ---------------------------------------------------------------- the moves
+
+def equilibrate(document: dict, step_number: int) -> Rewrite:
+    """k_i, k_-i -> inf at fixed K_i = k_i / k_-i: the step becomes a constraint."""
+    parent = mech_mod.from_document(document)
+    step = _step(document, step_number)
+    _require_plain_reversible(step, step_number, "equilibrate")
+    i = step_number
+    child = copy.deepcopy(document)
+    _strip_lineage(child)
+    child["mechanism"]["steps"][i - 1]["constraint"] = {
+        "kind": "equilibrated",
+        "notes": (f"quasi-equilibrium limit of the parent: k{i}, k_{i} -> inf at fixed "
+                  f"K{i} = k{i}/k_{i}; the step's net rate is the multiplier that keeps "
+                  "the relation satisfied"),
+    }
+    declared = _declared(document)
+    fwd, rev = declared.get(f"k{i}", {}), declared.get(f"k_{i}", {})
+    # K's box is the PROJECTION of the parent's: no new prior enters with the
+    # child, and every K the parent could have expressed is reachable.
+    bounds = None
+    if fwd.get("bounds") and rev.get("bounds"):
+        bounds = [float(fwd["bounds"][0]) - float(rev["bounds"][1]),
+                  float(fwd["bounds"][1]) - float(rev["bounds"][0])]
+    entry = {"name": f"K{i}"}
+    units = _units_ratio(fwd.get("units"), rev.get("units"))
+    if units:
+        entry["units"] = units
+    if bounds:
+        entry["bounds"] = bounds
+    entry["description"] = f"equilibrium constant of step {i}, the limit of k{i}/k_{i}"
+    params = []
+    for p in document.get("free_parameters", []):
+        if p["name"] == f"k{i}":
+            params.append(entry)
+        elif p["name"] == f"k_{i}":
+            continue
+        else:
+            params.append(copy.deepcopy(p))
+    if not any(p["name"] == f"K{i}" for p in params):
+        params.append(entry)
+    child["free_parameters"] = params
+    child["spec_id"] = f"{document['spec_id']}-qe{i}"
+    child["name"] = f"{document.get('name', document['spec_id'])}; step {i} quasi-equilibrated"
+    child_mech = mech_mod.from_document(child)
+    renamed = {n: n for n in parent.constant_names if n not in (f"k{i}", f"k_{i}")}
+    relations, eliminated, rate_law = symbolic_reduction(child)
+    derivation = (f"quasi-equilibrium limit of step {i} ({step.get('name', step['equation'])}): "
+                  f"k{i}, k_{i} -> inf at fixed K{i} = k{i}/k_{i}; "
+                  f"{parent.n_constants} -> {child_mech.n_constants} free constants")
+    return Rewrite(move="equilibrate", steps=(i,), document=child, derivation=derivation,
+                   removed=(f"k{i}", f"k_{i}"), added=(f"K{i}",), renamed=renamed,
+                   relations=relations, eliminated=eliminated, rate_law=rate_law)
+
+
+def make_irreversible(document: dict, step_number: int) -> Rewrite:
+    """k_-i -> 0: the step keeps its forward constant and loses its reverse."""
+    parent = mech_mod.from_document(document)
+    step = _step(document, step_number)
+    _require_plain_reversible(step, step_number, "irreversible")
+    i = step_number
+    child = copy.deepcopy(document)
+    _strip_lineage(child)
+    child["mechanism"]["steps"][i - 1]["reversible"] = False
+    child["free_parameters"] = [copy.deepcopy(p) for p in document.get("free_parameters", [])
+                                if p["name"] != f"k_{i}"]
+    child["spec_id"] = f"{document['spec_id']}-irr{i}"
+    child["name"] = f"{document.get('name', document['spec_id'])}; step {i} irreversible"
+    child_mech = mech_mod.from_document(child)
+    renamed = {n: n for n in parent.constant_names if n != f"k_{i}"}
+    derivation = (f"irreversibility limit of step {i} ({step.get('name', step['equation'])}): "
+                  f"k_{i} -> 0; {parent.n_constants} -> {child_mech.n_constants} free constants")
+    return Rewrite(move="irreversible", steps=(i,), document=child, derivation=derivation,
+                   removed=(f"k_{i}",), added=(), renamed=renamed,
+                   relations=symbolic_reduction(child)[0])
+
+
+def mergeable_pairs(document: dict) -> list[tuple[int, int, str]]:
+    """(producer, consumer, intermediate) triples the merge move can act on.
+
+    X qualifies when exactly one step produces it and exactly one other,
+    irreversible, step consumes it -- then k_consumer -> inf makes X quasi-steady
+    at zero and the two steps one. A reversible consumer is excluded because its
+    reverse would re-create X; an X that appears on both sides of one step is
+    not an intermediate of that step. The merged equation must still carry at
+    most one gas species per side, which is what the parser accepts.
+    """
+    mech = mech_mod.from_document(document)
+    out = []
+    for a, name in enumerate(mech.adsorbates):
+        producers = [s for s in mech.steps if a in s["products"] and a not in s["reactants"]]
+        consumers = [s for s in mech.steps if a in s["reactants"] and a not in s["products"]]
+        if len(producers) != 1 or len(consumers) != 1:
+            continue
+        p, c = producers[0], consumers[0]
+        if p is c or c["reversible"] or c["constraint"]:
+            continue
+        if p["products"][a] != 1 or c["reactants"][a] != 1:
+            continue                      # a stoichiometry of 2 is a different limit
+        if p["gas_reactant"] and c["gas_reactant"]:
+            continue
+        if p["gas_product"] and c["gas_product"]:
+            continue
+        out.append((p["step_number"], c["step_number"], name))
+    return out
+
+
+def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
+    """k_consumer -> inf with X quasi-steady at zero: two steps become one."""
+    pairs = {(p, c): x for p, c, x in mergeable_pairs(document)}
+    if (producer, consumer) not in pairs:
+        raise ValueError(
+            f"merge: steps {producer} and {consumer} do not share an intermediate that "
+            f"only {producer} produces and only {consumer} (irreversibly) consumes; "
+            f"mergeable pairs here: {sorted(pairs)}")
+    x_name = pairs[(producer, consumer)]
+    parent = mech_mod.from_document(document)
+    p, c = parent.steps[producer - 1], parent.steps[consumer - 1]
+    ads = list(parent.adsorbates)
+    x = ads.index(x_name)
+
+    def counts(side: dict[int, int], drop: int) -> dict[str, int]:
+        return {ads[idx]: n for idx, n in sorted(side.items()) if idx != drop}
+
+    left = counts(p["reactants"], x)
+    for name, n in counts(c["reactants"], x).items():
+        left[name] = left.get(name, 0) + n
+    right = counts(p["products"], x)
+    for name, n in counts(c["products"], x).items():
+        right[name] = right.get(name, 0) + n
+    # Keep the adsorbate declaration order on each side, as the examples do.
+    order = {name: k for k, name in enumerate(ads)}
+    left = dict(sorted(left.items(), key=lambda kv: order[kv[0]]))
+    right = dict(sorted(right.items(), key=lambda kv: order[kv[0]]))
+    equation = _render_equation(
+        p["gas_reactant"] or c["gas_reactant"], left, p["sites_left"] + c["sites_left"],
+        p["gas_product"] or c["gas_product"], right, p["sites_right"] + c["sites_right"])
+
+    child = copy.deepcopy(document)
+    _strip_lineage(child)
+    raw_p = child["mechanism"]["steps"][producer - 1]
+    raw_c = child["mechanism"]["steps"][consumer - 1]
+    merged = {
+        "equation": equation,
+        "name": f"{raw_p.get('name', f'step {producer}')} + {raw_c.get('name', f'step {consumer}')}, "
+                f"{x_name} quasi-steady",
+        "reversible": False,
+    }
+    steps = child["mechanism"]["steps"]
+    steps[producer - 1] = merged
+    del steps[consumer - 1]
+    child["mechanism"]["adsorbates"] = [a for a in child["mechanism"]["adsorbates"]
+                                        if a["name"] != x_name]
+
+    # Constants: the consumer's go, the producer's reverse goes (X is never
+    # there to run it), and every step after the consumer renumbers.
+    def child_name(name: str) -> str | None:
+        step, kind = constant_step(name)
+        if step == consumer:
+            return None
+        if step == producer and kind == "reverse":
+            return None
+        if step > consumer:
+            step -= 1
+        return {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}"}[kind]
+
+    renamed = {}
+    removed = []
+    for name in parent.constant_names:
+        new = child_name(name)
+        if new is None:
+            removed.append(name)
+        else:
+            renamed[name] = new
+    params = []
+    for entry in document.get("free_parameters", []):
+        new = child_name(entry["name"])
+        if new is None:
+            continue
+        entry = copy.deepcopy(entry)
+        entry["name"] = new
+        params.append(entry)
+    child["free_parameters"] = params
+    child["spec_id"] = f"{document['spec_id']}-merge{producer}{consumer}"
+    child["name"] = (f"{document.get('name', document['spec_id'])}; steps {producer} and "
+                     f"{consumer} merged, {x_name} removed")
+    child_mech = mech_mod.from_document(child)
+    assert child_mech.constant_names == tuple(renamed[n] for n in parent.constant_names
+                                              if n in renamed), (
+        "merge renumbering disagrees with the parser's packing order")
+    derivation = (f"quasi-steady-state limit of {x_name}: k{consumer} -> inf, steps {producer} "
+                  f"({p['name']}) and {consumer} ({c['name']}) merged into '{equation}', "
+                  f"{x_name} removed; {parent.n_constants} -> {child_mech.n_constants} free constants")
+    return Rewrite(move="merge", steps=(producer, consumer), document=child,
+                   derivation=derivation, removed=tuple(removed), added=(), renamed=renamed,
+                   relations=symbolic_reduction(child)[0])
+
+
+def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
+    """Dispatch by move name; what `propose.py` hands to the tool."""
+    if move == "equilibrate":
+        (i,) = steps
+        return equilibrate(document, i)
+    if move == "irreversible":
+        (i,) = steps
+        return make_irreversible(document, i)
+    if move == "merge":
+        p, c = steps
+        return merge_steps(document, p, c)
+    raise ValueError(f"unknown move {move!r}; moves are {MOVES}")
+
+
+# ---------------------------------------------------------------- sympy
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", name.replace("*", "_s"))
+
+
+def _physical_branch(solutions, theta, y, K):
+    """The solution whose eliminated coverages are positive on the interior.
+
+    A quadratic relation (`O2* + * <=> 2 O*`) has two roots and `positive=True`
+    on the symbols does not make sympy drop the negative one. Evaluate each
+    solution at a few interior points -- small positive coverages summing below
+    one, positive activities and constants -- and keep the one that is positive
+    at all of them. The DAE integrator's projected phase makes the same choice
+    numerically; the test that compares the two is what holds them together.
+    """
+    import random
+
+    rng = random.Random(0)
+    points = []
+    for _ in range(4):
+        cov = {sym: rng.uniform(0.01, 0.2) for sym in theta.values()}
+        cov.update({sym: rng.uniform(0.05, 0.9) for sym in y.values()})
+        cov.update({sym: 10 ** rng.uniform(-2, 2) for sym in K.values()})
+        points.append(cov)
+    for solution in solutions:
+        ok = True
+        for point in points:
+            for expr in solution.values():
+                value = expr.subs(point)
+                try:
+                    if not (value.is_real and float(value) > 0):
+                        ok = False
+                except TypeError:
+                    ok = False
+        if ok:
+            return solution
+    return None
+
+
+def symbolic_reduction(document: dict) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
+    """The closed form of a mechanism's equilibrated steps, when sympy can find it.
+
+    Returns ``(relations, eliminated, rate_law)``: each equilibrated step's
+    relation ``K_i * Pf_i - Pr_i`` in coverages and gas activities; the
+    coverages those relations plus the site balance eliminate, as expressions
+    in the remaining coverages; and every kinetic step's rate with those
+    substitutions made -- the Langmuir-Hinshelwood form. Empty dicts when the
+    system has no closed form (then the DAE is the only statement of the
+    model, and the report says so by their absence).
+
+    Which coverage a relation eliminates: the adsorbate on the step's product
+    side with the largest stoichiometry that no other equilibrated step has
+    already claimed, else one on the reactant side. Symbols are declared
+    positive so sympy returns the physical root of a quadratic relation.
+    """
+    mech = mech_mod.from_document(document)
+    if not mech.equilibrated_steps:
+        return (), {}, {}
+    theta = {name: sp.Symbol(f"theta_{_safe(name)}", positive=True) for name in mech.adsorbates}
+    y = {name: sp.Symbol(f"y_{_safe(name)}", positive=True) for name in mech.gas}
+    theta_v = 1 - sum(theta.values())
+    K = {}
+    relations = []
+    targets = []
+    claimed: set[str] = set()
+    for pos in mech.equilibrated_steps:
+        step = mech.steps[pos]
+        i = step["step_number"]
+        K[i] = sp.Symbol(f"K{i}", positive=True)
+        pf = theta_v ** step["sites_left"]
+        for idx, n in step["reactants"].items():
+            pf *= theta[mech.adsorbates[idx]] ** n
+        if step["gas_reactant"]:
+            pf *= y[step["gas_reactant"]]
+        pr = theta_v ** step["sites_right"]
+        for idx, n in step["products"].items():
+            pr *= theta[mech.adsorbates[idx]] ** n
+        if step["gas_product"]:
+            pr *= y[step["gas_product"]]
+        relations.append(sp.expand(K[i] * pf - pr))
+        candidates = sorted(step["products"].items(), key=lambda kv: -kv[1]) \
+            + sorted(step["reactants"].items(), key=lambda kv: -kv[1])
+        target = next((mech.adsorbates[idx] for idx, _ in candidates
+                       if mech.adsorbates[idx] not in claimed), None)
+        if target is not None:
+            claimed.add(target)
+            targets.append(theta[target])
+    rendered = tuple(f"{sp.sstr(r)} = 0" for r in relations)
+    if len(targets) != len(relations):
+        return rendered, {}, {}
+    try:
+        solutions = sp.solve(relations, targets, dict=True)
+    except (NotImplementedError, ValueError):
+        return rendered, {}, {}
+    if not solutions:
+        return rendered, {}, {}
+    solution = _physical_branch(solutions, theta, y, K)
+    if solution is None:
+        return rendered, {}, {}
+    eliminated = {str(sym): sp.sstr(sp.simplify(expr)) for sym, expr in solution.items()}
+    rate_law = {}
+    for pos, step in enumerate(mech.steps):
+        if pos in mech.equilibrated_steps:
+            continue
+        i = step["step_number"]
+        kf = sp.Symbol(f"k{i}", positive=True)
+        fwd = kf * theta_v ** step["sites_left"]
+        for idx, n in step["reactants"].items():
+            fwd *= theta[mech.adsorbates[idx]] ** n
+        if step["gas_reactant"]:
+            fwd *= y[step["gas_reactant"]]
+        rate = fwd
+        if step["reverse_index"] is not None:
+            kr = sp.Symbol(f"k_{i}", positive=True)
+            rev = kr * theta_v ** step["sites_right"]
+            for idx, n in step["products"].items():
+                rev *= theta[mech.adsorbates[idx]] ** n
+            if step["gas_product"]:
+                rev *= y[step["gas_product"]]
+            rate = fwd - rev
+        rate_law[step["name"]] = sp.sstr(sp.simplify(rate.subs(solution)))
+    return rendered, eliminated, rate_law

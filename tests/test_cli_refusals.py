@@ -1,0 +1,148 @@
+"""Every refusal at the tool boundary, each by its named reason.
+
+A reduction against the wrong fit, a fit that is not a solution, a joint fit or
+an axial spec would each produce a plausible child with no error anywhere; the
+declaration asks for refusals, not warnings. Exercised on a `RunContext` over a
+real local store with hand-planted artifacts, so no fit has to run.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tcat_tool.sdk.contract import RunContext, ToolError
+from tcat_tool.sdk.store.local import LocalStore
+
+from tcat_reduce import cli
+
+SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
+
+pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
+
+SPEC_ID = "spec-co-ox-5step-reversible-full-2026-09-28-aaaaaa"
+FIT_ID = "fit-campaign-2026-09-28-bbbbbb"
+
+
+def _plant(store: LocalStore, artifact_id: str, files: dict) -> None:
+    """A hand-planted artifact; the store insists on a provenance record."""
+    files = {"provenance.json": {"artifact_id": artifact_id, "inputs": []}} | files
+    with store.staging() as workdir:
+        for name, payload in files.items():
+            (workdir / name).write_text(json.dumps(payload), encoding="utf-8")
+        store.put(workdir, artifact_id, durability="ephemeral")
+
+
+def _good_run(label="b29-186"):
+    return {"label": label, "temperature_K": 459.15, "constants": ["k1"], "log10_k": [1.0],
+            "log10_scale": -3.8, "residual_sum_of_squares": 1.0, "newton_residual_max": 1e-15,
+            "jacobian_source": "ad-verified", "geometry": {"flat_directions": [{"k1": 1.0}]}}
+
+
+@pytest.fixture
+def store(tmp_path):
+    local = LocalStore(tmp_path / "store")
+    _plant(local, SPEC_ID, {"model-spec.json": json.loads(PARENT.read_text("utf-8"))})
+    return local
+
+
+def _ctx(store, tmp_path, inputs, **params):
+    return RunContext(artifact_id="red-test-2026-09-28-cccccc", workdir=tmp_path / "work",
+                      inputs=list(inputs), parameters=dict(params), durability="ephemeral",
+                      store=store, args=None)
+
+
+def test_method_is_required_and_mbam_is_declared_but_not_implemented_here(store, tmp_path):
+    with pytest.raises(ToolError, match="`method` is required"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID]))
+    with pytest.raises(ToolError, match="not implemented here"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="mbam"))
+    with pytest.raises(ToolError, match="registry names"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="drg"))
+
+
+def test_step_tolerance_is_refused_under_limit_ladder(store, tmp_path):
+    with pytest.raises(ToolError, match="step_tolerance is a geodesic tolerance"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder",
+                         step_tolerance=0.001))
+
+
+def test_an_ensemble_whose_provenance_does_not_name_the_spec_at_input_0_is_refused(store, tmp_path):
+    _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": ["spec-other-2026-09-28-dddddd"]},
+                           "report.json": {"runs": [_good_run()]}})
+    with pytest.raises(ToolError, match="is not a fit of input 0"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
+
+
+def test_a_parent_with_an_inadmissible_certificate_is_refused(store, tmp_path):
+    bad = _good_run() | {"newton_residual_max": 9.06}
+    _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
+    with pytest.raises(ToolError, match="not a solution of the equations"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
+
+
+def test_a_parent_whose_jacobian_is_unverifiable_is_refused(store, tmp_path):
+    bad = _good_run() | {"jacobian_source": "none"}
+    _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
+    with pytest.raises(ToolError, match="unverifiable"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
+
+
+def test_a_joint_fit_ensemble_is_refused_with_its_named_follow_up(store, tmp_path):
+    _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]},
+                           "report.json": {"parameters": ["dH_CO*"], "theta": [1.0]}})
+    with pytest.raises(ToolError, match="joint .* fit; this method reduces per-temperature"):
+        cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
+
+
+def test_an_axial_spec_is_refused_with_its_named_follow_up(tmp_path):
+    axial = SPECS / "model-spec-co-ox-axial.json"
+    if not axial.exists():
+        pytest.skip("axial example not generated")
+    local = LocalStore(tmp_path / "store")
+    axial_id = "spec-co-ox-5step-axial-2026-09-28-eeeeee"
+    _plant(local, axial_id, {"model-spec.json": json.loads(axial.read_text("utf-8"))})
+    with pytest.raises(ToolError, match="axially-dispersed bed"):
+        cli._reduce(_ctx(local, tmp_path, [axial_id, FIT_ID], method="limit-ladder"))
+
+
+def test_the_recomputed_parent_rss_must_agree_with_the_reported_one():
+    """`parent_evidence` is the guard; a report whose RSS this toolchain cannot
+    reproduce is refused by name rather than reduced against."""
+    from tcat_reduce import score
+
+    class Run:
+        label = "b29-186"
+
+    with pytest.raises(score.EvidenceMismatch, match="does not match rebuilt run"):
+        score.parent_evidence(None, [Run()], {"runs": [_good_run(label="other")]}, {})
+
+
+def test_hashed_parameters_are_present_only_when_given_so_a_dry_run_needs_no_method():
+    parser = cli.REDUCE.build_parser()
+    args = parser.parse_args(["--in", SPEC_ID, "--in", FIT_ID, "--dry-run"])
+    assert cli._reduce_hashed(args, {}) == {}
+    args = parser.parse_args(["--in", SPEC_ID, "--in", FIT_ID, "--method", "limit-ladder",
+                              "--target-parameters", "6"])
+    assert cli._reduce_hashed(args, {}) == {"method": "limit-ladder", "target_parameters": 6}
+    assert cli._reduce_hashed(args, {"target_parameters": "5"})["target_parameters"] == 5
+
+
+def test_every_candidate_row_is_read_from_the_result_objects():
+    """No literal move name, verdict or derivation is stamped into a row
+    (CLAUDE.md fragile 48): the writer reads them off the Rewrite and the
+    ScoredCandidate. A source scan holds the writer to that."""
+    import ast
+    import inspect
+
+    from tcat_reduce import score
+
+    tree = ast.parse(inspect.getsource(score.as_row))
+    literals = {node.value for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    for forbidden in ("accepted", "rejected", "equilibrate", "irreversible", "merge",
+                      "limit-ladder"):
+        assert forbidden not in literals, f"as_row stamps {forbidden!r} as a literal"

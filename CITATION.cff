@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "tcat-reduce: reduce a mechanism to the parameters its data can support (quasi-equilibration, irreversibility and step-merge limits from a fit's flat directions, refitted warm, gated by the F-form likelihood ratio)"
+abstract: >-
+  Implements the declared tool `tcat-reduce` under the `limit-ladder` method. Emits the reduced mechanism as a model-spec carrying derived_from and its one-line derivation; quasi-equilibrated steps are integrated by tcat-kinetics as an index-1 DAE.
+type: software
+version: 0.1.0
+date-released: "2026-09-28"
+license: MIT
+repository-code: "https://github.com/TransientCatalysis/tcat-reduce"
+keywords:
+  - catalysis
+  - transient kinetics
+authors:
+  - family-names: Medford
+    given-names: A. J.
+    affiliation: Georgia Institute of Technology
+    orcid: "https://orcid.org/0000-0001-8311-9581"
+references:
+  - type: software
+    title: "tcat-tool-standard"
+    version: "0.5.0"
+    repository-code: "https://github.com/TransientCatalysis/tcat-tool-standard"
+    notes: "The analysis hub whose tool contract this spoke conforms to."

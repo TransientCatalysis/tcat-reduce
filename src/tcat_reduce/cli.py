@@ -1,0 +1,324 @@
+"""`tcat-reduce`: the conforming shell over network / propose / score.
+
+    tcat-reduce --in <model-spec> --in <fit of that spec> --param method=limit-ladder
+    tcat-reduce ... --target-parameters 6        # walk accepted rungs down to six
+
+Input 0 is the mechanism, input 1 the fit that is the evidence about it --
+REQUIRED to be a fit of that mechanism, checked against the fit's provenance,
+because a reduction against someone else's fit of a different mechanism is not
+a defensible operation and would produce a plausible child with no error
+anywhere (the declaration's own words). The output is a model-spec: the
+best-ratio candidate, minted whether the gate accepted it or not, with the
+verdict and every candidate's cost in `reduce-report.json`. A worse-fitting
+reduction is still a result; how much was lost is the number a reader needs.
+
+Refusals live at RUN time so that `--dry-run` computes an id for any
+parameter value, which is what `tcat-conform` probes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+from tcat_reduce import __version__  # noqa: E402
+from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
+from tcat_tool.sdk.provenance import read_record
+from tcat_kinetics import mechanism as mech_mod
+from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
+from tcat_kinetics.thermo_model import spec_thermodynamics
+from tcat_kinetics._cli import _short_name
+
+from . import network, propose, score
+
+#: This repository, stamped into every record this tool writes (not hashed:
+#: the identity is the source digest; this says where that source lives).
+SPOKE = "tcat-reduce"
+METHOD = "limit-ladder"
+REGISTRY = "reduction-methods"
+
+
+def _reduce_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--method", default=None,
+                   help=f"reduction procedure from the hub's `{REGISTRY}` registry; required")
+    p.add_argument("--target-parameters", type=int, default=None,
+                   help="walk ACCEPTED rungs until the child has this many free constants; "
+                        "absent means one step")
+    p.add_argument("--step-tolerance", type=float, default=None,
+                   help="geodesic tolerance; read by `mbam` only and refused otherwise")
+
+
+def _reduce_hashed(args, params: dict) -> dict:
+    """The declaration's three hashed parameters, each only when given.
+
+    `method` has no default -- two procedures reducing one parent are different
+    claims -- so it is hashed when present and its absence is refused at run
+    time, not here: a dry run must still compute an id. `target_parameters`
+    bounds the answer. `step_tolerance` is declared hashed and is READ by the
+    geodesic method alone; under `limit-ladder` a value would be hashed and
+    ignored, which fragile 47 forbids, so the run refuses it.
+    """
+    out = dict(params)
+    if args.method is not None:
+        out.setdefault("method", args.method)
+    if args.target_parameters is not None:
+        out.setdefault("target_parameters", args.target_parameters)
+    if args.step_tolerance is not None:
+        out.setdefault("step_tolerance", args.step_tolerance)
+    if "target_parameters" in out:
+        out["target_parameters"] = int(out["target_parameters"])
+    if "step_tolerance" in out:
+        out["step_tolerance"] = float(out["step_tolerance"])
+    return out
+
+
+def _reduce_name(_args, inputs) -> str:
+    stem = inputs[0].split("-20")[0] if inputs else "reduce"
+    parts = [p for p in stem.split("-") if p not in ("spec",)]
+    return _short_name("-".join(parts)) if parts else "reduce"
+
+
+def _read_spec(directory) -> dict:
+    directory = Path(directory)
+    for candidate in sorted(directory.glob("*.json")):
+        if candidate.name == "provenance.json":
+            continue
+        document = json.loads(candidate.read_text(encoding="utf-8"))
+        if "spec_id" in document and "family" in document:
+            return document
+    raise ToolError(
+        f"input 0 ({directory.name}) is not a model specification; tcat-reduce takes the "
+        "specification first and a fit of it second")
+
+
+def _require_method(ctx: RunContext) -> str:
+    from tcat_tool.declare import capability_values
+
+    method = ctx.parameters.get("method")
+    names = capability_values(REGISTRY)
+    if method is None:
+        raise ToolError(
+            f"`method` is required (--param method=<name>); the `{REGISTRY}` registry holds "
+            f"{names}, and this spoke implements {METHOD!r}")
+    if method == "mbam":
+        raise ToolError(
+            "`mbam` is declared and not implemented here: it needs a geodesic on second "
+            "derivatives this tree cannot yet certify (see the registry's blocked_on). This "
+            f"spoke implements {METHOD!r}")
+    if method != METHOD:
+        raise ToolError(f"this spoke implements {METHOD!r}, not {method!r}; registry names: {names}")
+    if "step_tolerance" in ctx.parameters:
+        raise ToolError(
+            "step_tolerance is a geodesic tolerance read by `mbam` alone; under "
+            f"{METHOD!r} it would enter the id and change nothing (fragile 47). Drop it.")
+    return method
+
+
+def _load_evidence(ctx: RunContext, parent_document: dict):
+    """The fit artifact, checked to be a per-temperature fit OF input 0."""
+    fit_dir = ctx.input_path(1)
+    try:
+        record = read_record(fit_dir)
+    except FileNotFoundError as exc:
+        raise ToolError(f"input 1 ({ctx.inputs[1]}) carries no provenance record") from exc
+    named = record.get("inputs") or []
+    if not named or named[0] != ctx.inputs[0]:
+        raise ToolError(
+            f"input 1 ({ctx.inputs[1]}) is not a fit of input 0: its provenance names "
+            f"{named[0] if named else 'nothing'} at input 0, and a reduction is a statement "
+            "about a mechanism and a dataset jointly. Reduce against a fit of this "
+            "specification.")
+    if not (fit_dir / "report.json").exists():
+        raise ToolError(f"input 1 ({ctx.inputs[1]}) has no report.json; is it a fit artifact?")
+    report = json.loads((fit_dir / "report.json").read_text(encoding="utf-8"))
+    if "runs" not in report:
+        raise ToolError(
+            "input 1 is a joint (thermodynamically consistent) fit; this method reduces "
+            "per-temperature fits, whose per-run geometry is the evidence it reads. The "
+            "joint parameterisation carries an equilibrated step naturally (log10 K from "
+            "the fitted dH, dS) and is a named follow-up.")
+    for entry in report["runs"]:
+        worst = entry.get("newton_residual_max")
+        if worst is None or not np.isfinite(worst) or worst > NEWTON_ADMISSIBLE:
+            raise ToolError(
+                f"the parent fit's trajectory on {entry.get('label')} is not a solution of the "
+                f"equations (certificate {worst} against {NEWTON_ADMISSIBLE:g}); a limit of a "
+                "non-solution is not a mechanism. Refit the parent first.")
+        if entry.get("jacobian_source") in (None, "none"):
+            raise ToolError(
+                f"the parent fit's Jacobian on {entry.get('label')} is unverifiable "
+                "(jacobian_source 'none'), so its flat directions are not evidence. On this "
+                "landscape that is the signature of a cold multistart landing off any basin "
+                "(R2 below zero, every column refused): anchor the fit on the optimum of a "
+                "mechanism it nests (`tcat-fit ... --in <nested fit>`) and reduce that.")
+    ensemble = None
+    if (fit_dir / "ensemble.json").exists():
+        ensemble = json.loads((fit_dir / "ensemble.json").read_text(encoding="utf-8"))
+    return record, report, ensemble
+
+
+def _reduce(ctx: RunContext) -> None:
+    method = _require_method(ctx)
+    parent_document = _read_spec(ctx.input_path(0))
+    parent = mech_mod.from_document(parent_document)
+    if mech_mod.spec_reactor(parent) is not None:
+        raise ToolError(
+            f"{parent.spec_id} asks for the axially-dispersed bed; this method scores "
+            "candidates through the gradientless fitter, whose DAE path is where "
+            "quasi-equilibrated steps are integrated today. The bed is a named follow-up.")
+    if spec_thermodynamics(parent) is not None:
+        raise ToolError(
+            f"{parent.spec_id} carries a thermodynamics block (joint fit); see the joint "
+            "refusal on the evidence input.")
+    record, report, ensemble = _load_evidence(ctx, parent_document)
+    ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, {parent.n_constants} free "
+            f"constants; evidence {ctx.inputs[1]} over {len(report['runs'])} runs")
+
+    runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    try:
+        evidence = score.parent_evidence(parent, runs, report, settings)
+    except score.EvidenceMismatch as exc:
+        raise ToolError(str(exc)) from exc
+    ctx.log("parent residual reproduced on every run; n_eff "
+            + ", ".join(f"{n:.0f}" for n in evidence.n_eff))
+
+    target = ctx.parameters.get("target_parameters")
+    target = int(target) if target is not None else None
+    rungs = []
+    document = parent_document
+    stop_reason = "one step (no target_parameters)"
+    while True:
+        candidates, unsupported = propose.candidates_from_report(document, report, ensemble)
+        if not candidates:
+            if not rungs:
+                raise ToolError(
+                    "the evidence proposes no candidate this method can act on; the "
+                    f"unsupported limits were: {json.dumps(unsupported)[:600]}")
+            stop_reason = "no candidate proposed from the last accepted rung"
+            break
+        ctx.log(f"{len(candidates)} candidate(s): "
+                + ", ".join(f"{c.move}{c.steps}" for c in candidates))
+        rows, scored_all = [], []
+        for candidate in candidates:
+            try:
+                rewrite = network.apply(document, candidate.move, candidate.steps)
+            except ValueError as exc:
+                rows.append({"move": candidate.move, "steps": list(candidate.steps),
+                             "proposed_from": candidate.proposed_from,
+                             "verdict": "rewrite-refused", "message": str(exc)})
+                ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
+                continue
+            scan = None
+            if candidate.proposed_from.get("kind") == "flat_direction":
+                scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
+            scored = score.score_candidate(rewrite, evidence, log=ctx.log)
+            scored_all.append(scored)
+            rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
+                                     direction_scan_result=scan))
+        scorable = [s for s in scored_all if np.isfinite(s.ratio)]
+        if not scorable:
+            if not rungs:
+                raise ToolError("no candidate could be refitted; see the log for each failure")
+            stop_reason = "no candidate of the last accepted rung could be refitted"
+            break
+        best = min(scorable, key=lambda s: s.ratio)
+        rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
+                      "unsupported_limits": unsupported,
+                      "chosen": {"move": best.rewrite.move, "steps": list(best.rewrite.steps),
+                                 "verdict": best.verdict, "ratio": best.ratio,
+                                 "threshold": best.threshold},
+                      "child_document": best.rewrite.document})
+        document = best.rewrite.document
+        child = best.child
+        if target is None:
+            break
+        if best.verdict != "accepted":
+            stop_reason = f"the best candidate of rung {len(rungs)} was {best.verdict}"
+            break
+        if child.n_constants <= target:
+            stop_reason = f"reached {child.n_constants} free constants (target {target})"
+            break
+        # The next rung's evidence is this rung's refit: its FitResults carry
+        # the geometry the proposer reads, and its residual is the new parent's.
+        evidence = score.evidence_from_results(child, runs, best.results, settings)
+        report = {"runs": [r.as_dict() for r in best.results]}
+        ensemble = None
+    final = rungs[-1]
+    child_document = dict(final["child_document"])
+    child_document["derived_from"] = f"art://{ctx.inputs[0]}"
+    child_document["derivation"] = (
+        "; then ".join(r["candidates"][_chosen_index(r)]["derivation"] for r in rungs)
+        if len(rungs) > 1 else final["candidates"][_chosen_index(final)]["derivation"])
+    child_document["provenance"] = ctx.artifact_id
+    child_document.setdefault("extensions", {})["artifact_id"] = ctx.artifact_id
+
+    from tcat_data import validate_model_spec
+
+    check = validate_model_spec(child_document)
+    if not check.ok:
+        raise ToolError(f"the reduced specification is not valid:\n{check.render()}")
+    parsed = mech_mod.from_document(child_document)
+    verified = mech_mod.validate_with_discopt(parsed, [1.0] * parsed.n_constants, 500.0)
+    if not verified["ok"]:
+        raise ToolError("discopt-mkm rejects the reduced mechanism (element or site balance): "
+                        + "; ".join(verified["errors"]))
+    ctx.log(f"child {parsed.spec_id}: {len(parsed.steps)} steps, {parsed.n_constants} free "
+            f"constants; verdict {final['chosen']['verdict']} (ratio {final['chosen']['ratio']:.4f} "
+            f"vs {final['chosen']['threshold']:.4f})")
+
+    (ctx.workdir / "model-spec.json").write_text(
+        json.dumps(child_document, indent=2) + "\n", encoding="utf-8")
+    payload = {
+        "method": method,
+        "parent_spec_id": parent.spec_id,
+        "parent_artifact": ctx.inputs[0],
+        "evidence_artifact": ctx.inputs[1],
+        "settings": settings,
+        "level": score.LEVEL,
+        "score_multistart": score.SCORE_MULTISTART,
+        "max_candidates": propose.MAX_CANDIDATES,
+        "target_parameters": target,
+        "stop_reason": stop_reason,
+        "rungs": rungs,
+        "child_spec_id": child_document["spec_id"],
+        "child_n_free_constants": parsed.n_constants,
+        "derivation": child_document["derivation"],
+    }
+    (ctx.workdir / "reduce-report.json").write_text(
+        json.dumps(payload, indent=2, default=score._jsonable) + "\n", encoding="utf-8")
+
+
+def _chosen_index(rung: dict) -> int:
+    chosen = rung["chosen"]
+    for k, row in enumerate(rung["candidates"]):
+        if row.get("move") == chosen["move"] and row.get("steps") == chosen["steps"] \
+                and "derivation" in row:
+            return k
+    raise RuntimeError("the chosen candidate is not among the rung's rows")
+
+
+REDUCE = Tool(
+    spoke=SPOKE,
+    version=__version__,
+    libraries=("tcat_kinetics", "tcat_fit"),
+    name="tcat-reduce",
+    prefix="red",
+    help="Reduce a mechanism to the parameters its data can support; emits a model-spec.",
+    epilog=("The child is a LIMIT of the parent -- a step quasi-equilibrated, made\n"
+            "irreversible, or merged through a quasi-steady intermediate -- chosen from\n"
+            "the fit's flat directions, refitted warm, and gated by the F-form\n"
+            "likelihood ratio at the effective sample size."),
+    run=_reduce,
+    min_inputs=2,
+    max_inputs=2,
+    add_arguments=_reduce_arguments,
+    hashed_parameters=_reduce_hashed,
+    artifact_name=_reduce_name,
+    default_durability="durable",
+    notes="tcat-reduce. Prototype of the limit-ladder method on the gradientless path.",
+)
+
+reduce_main = entry_point(REDUCE)

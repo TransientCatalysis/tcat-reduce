@@ -1,0 +1,19 @@
+{
+  "standard_version": "0.3.0",
+  "spoke_id": "tcat-reduce",
+  "kind": "analysis",
+  "name": "tcat-reduce",
+  "stewards": [
+    {
+      "name": "A. J. Medford",
+      "institution": "Georgia Institute of Technology",
+      "role": "analysis_owner",
+      "github": "ajmedford",
+      "orcid": "0000-0001-8311-9581"
+    }
+  ],
+  "maturity": {
+    "rung": "sandbox"
+  },
+  "notes": "Implements the declared tool `tcat-reduce` under the `limit-ladder` method: quasi-equilibration, irreversibility and step-merge limits proposed from a fit's flat directions, scored by warm refit, accepted by the F-form likelihood-ratio gate."
+}

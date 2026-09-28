@@ -1,0 +1,342 @@
+"""What each candidate costs on the same data, and whether the gate accepts it.
+
+A reduction is a statement about a model AND a dataset jointly, so the tool
+rebuilds the fit's runs from the fit's own provenance (the data artifacts and
+the hashed settings it was minted under), recomputes the parent's residual at
+its recorded optimum and REFUSES if that does not reproduce the reported value
+-- two guards, and a disagreement means this toolchain cannot reproduce the
+evidence it is being asked to reduce against, which is not a warning.
+
+Each candidate is refitted from the embedding point (`Rewrite.warm_start`: the
+child at the parent's optimum, where it reproduces the parent's residual in the
+limit) plus a few random starts, through `tcat_fit.fit.fit_campaign` -- the
+fitter's own protocol, anchor first with the scale free, then the others with
+it held. The verdict is the F-form likelihood-ratio gate at the EFFECTIVE
+sample size (`tcat_fit.threshold`): accepted when
+
+    sum(RSS_child) / sum(RSS_parent) <= 1 + d F(d, dof) / dof,
+    d = n_runs * n_removed, dof = sum(n_eff) - (n_runs * p_parent + 1),
+
+which is the profile-likelihood boundary generalised to d removed parameters.
+Pooling per-temperature fits under one gate treats them as one model, which
+they are not quite; the per-run ratios are carried so a reader can disagree.
+
+`LEVEL` and `SCORE_MULTISTART` are constants of the `limit-ladder` method: a
+different level or budget is a different procedure, and would be a different
+registry name (CLAUDE.md fragile 22).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from tcat_kinetics import data as _data
+from tcat_kinetics import mechanism as mech_mod
+from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
+from tcat_fit import fit as _fit
+from tcat_fit import threshold as _threshold
+
+from .network import Rewrite
+
+LEVEL = 0.95
+#: Random starts beside the embedding seed. ONE, measured: a start costs ~20 s
+#: per run on B29 and a candidate carries the fitter's full post-fit guards, so
+#: three random starts put a rung at an hour; the seed is the start that means
+#: something (the child at the parent's optimum) and the random one is the guard
+#: against its basin.
+SCORE_MULTISTART = 1
+#: The recomputed parent RSS must agree with the reported one to this relative
+#: tolerance. The reported value was computed by the same integrator at the same
+#: point; anything beyond rounding means a different toolchain minted the fit.
+RSS_AGREEMENT_RTOL = 1e-6
+SCAN_DECADES = (-2.0, -1.0, 1.0, 2.0)
+
+
+class EvidenceMismatch(ValueError):
+    """The fit's evidence does not reproduce under this toolchain."""
+
+
+@dataclass
+class ParentEvidence:
+    mech: object
+    runs: list
+    settings: dict
+    log10: list[dict[str, float]]          # per run, by constant name
+    log10_scale: list[float]
+    rss_reported: list[float]
+    rss_recomputed: list[float]
+    n_eff: list[float]
+    residual_fns: list = field(default_factory=list, repr=False)
+
+    @property
+    def rss_total(self) -> float:
+        return float(sum(self.rss_recomputed))
+
+    @property
+    def n_parameters(self) -> int:
+        """The per-temperature model's count: constants per run plus one shared scale."""
+        return len(self.runs) * self.mech.n_constants + 1
+
+    def vector(self, i: int, names=None) -> np.ndarray:
+        names = list(names or self.mech.constant_names)
+        return np.asarray([self.log10[i][n] for n in names] + [self.log10_scale[i]])
+
+
+def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") -> tuple[list, dict]:
+    """The fit's runs, from the artifacts and settings its provenance names.
+
+    Inputs after the specification are data; an input carrying `report.json`
+    and no `dataset.json` was the fit's warm-start anchor and is skipped, as
+    the fitter skips it.
+    """
+    from pathlib import Path
+
+    settings = dict(record.get("parameters", {}))
+    dt = float(settings.get("dt", 0.05))
+    runs = []
+    for artifact_id in record["inputs"][1:]:
+        directory = Path(store.get(artifact_id))
+        if not (directory / "dataset.json").exists() and (directory / "report.json").exists():
+            continue
+        document = _data.read_dataset_document(directory)
+        table = _data.read_table(directory)
+        runs.append(_data.run_from(mech, document, table, dt, observed_species))
+    if not runs:
+        raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
+    return runs, settings
+
+
+def _plain_residual(mech, run, settings):
+    predict, _residual, _newton = _data._make_residual(
+        mech, run, censoring=settings.get("censoring", "ignore"), solver=settings.get("solver"))
+
+    def plain(vector):
+        return np.asarray(predict(np.asarray(vector, dtype=float))) - run.observed
+
+    return plain
+
+
+def parent_evidence(mech, runs: list, report: dict, settings: dict) -> ParentEvidence:
+    """Recompute the parent at its recorded optimum and hold it to the report."""
+    entries = report["runs"]
+    if len(entries) != len(runs):
+        raise EvidenceMismatch(
+            f"the report carries {len(entries)} runs and the provenance rebuilt {len(runs)}")
+    log10, scales, reported, recomputed, n_eff, fns = [], [], [], [], [], []
+    for entry, run in zip(entries, runs):
+        if entry.get("label") != run.label:
+            raise EvidenceMismatch(
+                f"report run {entry.get('label')!r} does not match rebuilt run {run.label!r}")
+        by_name = dict(zip(entry["constants"], entry["log10_k"]))
+        missing = [n for n in mech.constant_names if n not in by_name]
+        if missing:
+            raise EvidenceMismatch(f"the report has no value for {missing} on {run.label}")
+        plain = _plain_residual(mech, run, settings)
+        vector = [by_name[n] for n in mech.constant_names] + [float(entry["log10_scale"])]
+        residual = plain(vector)
+        rss = float(residual @ residual)
+        want = float(entry["residual_sum_of_squares"])
+        if not np.isclose(rss, want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
+            raise EvidenceMismatch(
+                f"{run.label}: the parent's residual at its recorded optimum recomputes to "
+                f"{rss:.10g} against the reported {want:.10g}; this toolchain does not "
+                "reproduce the fit it is asked to reduce against. Refit the parent under the "
+                "installed tools and reduce against that.")
+        log10.append(by_name)
+        scales.append(float(entry["log10_scale"]))
+        reported.append(want)
+        recomputed.append(rss)
+        n_eff.append(_threshold.effective_n([residual]))
+        fns.append(plain)
+    return ParentEvidence(mech=mech, runs=runs, settings=settings, log10=log10,
+                          log10_scale=scales, rss_reported=reported, rss_recomputed=recomputed,
+                          n_eff=n_eff, residual_fns=fns)
+
+
+def evidence_from_results(mech, runs: list, results: list, settings: dict) -> ParentEvidence:
+    """A rung's refit as the evidence for the NEXT rung (the in-run ladder)."""
+    log10, scales, rss, n_eff, fns = [], [], [], [], []
+    for run, result in zip(runs, results):
+        plain = _plain_residual(mech, run, settings)
+        vector = np.concatenate([result.log10_k, [result.log10_scale]])
+        residual = plain(vector)
+        log10.append(dict(zip(mech.constant_names, map(float, result.log10_k))))
+        scales.append(float(result.log10_scale))
+        rss.append(float(residual @ residual))
+        n_eff.append(_threshold.effective_n([residual]))
+        fns.append(plain)
+    return ParentEvidence(mech=mech, runs=runs, settings=settings, log10=log10,
+                          log10_scale=scales, rss_reported=list(rss), rss_recomputed=rss,
+                          n_eff=n_eff, residual_fns=fns)
+
+
+def direction_scan(evidence: ParentEvidence, loadings: dict[str, float]) -> dict:
+    """RSS ratio at +/-1 and +/-2 decades along a flat direction, per run.
+
+    Four integrations per run. The sign of a flat direction is arbitrary, so
+    the scan is what tells a reader whether the data is indifferent both ways
+    (a genuine ridge) or wanted the limit we cannot take.
+    """
+    names = list(evidence.mech.constant_names)
+    v = np.zeros(len(names) + 1)
+    for name, w in loadings.items():
+        bare = name[6:] if name.startswith("log10_") else name
+        if bare in names:
+            v[names.index(bare)] = float(w)
+    norm = float(np.linalg.norm(v))
+    if norm == 0.0:
+        return {"loadings": loadings, "note": "no loading on a constant of this mechanism"}
+    v = v / norm
+    out = {"loadings": loadings, "decades": list(SCAN_DECADES), "ratio_by_run": {}}
+    for i, (run, plain) in enumerate(zip(evidence.runs, evidence.residual_fns)):
+        base = evidence.vector(i)
+        rows = []
+        for step in SCAN_DECADES:
+            r = plain(base + step * v)
+            rss = float(r @ r) if np.isfinite(r).all() else float("nan")
+            rows.append(rss / evidence.rss_recomputed[i])
+        out["ratio_by_run"][run.label] = rows
+    return out
+
+
+@dataclass
+class ScoredCandidate:
+    rewrite: Rewrite
+    results: list = field(default_factory=list, repr=False)
+    log10_scale: float = float("nan")
+    rss_child: list[float] = field(default_factory=list)
+    ratio: float = float("nan")
+    threshold: float = float("nan")
+    n_eff_total: float = float("nan")
+    dof: float = float("nan")
+    n_removed: int = 0
+    verdict: str = "unscored"
+    message: str = ""
+    warm_start: list[dict] = field(default_factory=list)
+    level: float = LEVEL
+    multistart: int = SCORE_MULTISTART
+
+    @property
+    def child(self):
+        return mech_mod.from_document(self.rewrite.document)
+
+
+def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
+                    multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
+    """Refit the child warm from the parent and apply the gate."""
+    child = mech_mod.from_document(rewrite.document)
+    settings = evidence.settings
+    scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
+    seeds = []
+    for i in range(len(evidence.runs)):
+        warm = rewrite.warm_start(evidence.log10[i])
+        scored.warm_start.append(warm)
+        seeds.append(np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]]))
+
+    n_runs = len(evidence.runs)
+    scored.n_removed = n_runs * rewrite.n_removed
+    scored.n_eff_total = float(sum(evidence.n_eff))
+    scored.dof = max(scored.n_eff_total - evidence.n_parameters, 1.0)
+    scored.threshold = _threshold.f_form_threshold(
+        scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
+    try:
+        results, log10_scale = _fit.fit_campaign(
+            child, evidence.runs, n_multistart=multistart,
+            max_nfev=int(settings.get("max_nfev", 400)),
+            censoring=settings.get("censoring", "ignore"),
+            seeds=seeds, solver=settings.get("solver"))
+    except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
+        scored.verdict = "refit-failed"
+        scored.message = f"{type(exc).__name__}: {exc}"
+        if log:
+            log(f"  {rewrite.move}{rewrite.steps}: refit failed: {scored.message}")
+        return scored
+    scored.results = list(results)
+    scored.log10_scale = float(log10_scale)
+    scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
+    inadmissible = [r.label for r in results
+                    if r.newton_residual_max is None or not np.isfinite(r.newton_residual_max)
+                    or r.newton_residual_max > NEWTON_ADMISSIBLE
+                    or not np.isfinite(r.residual_sum_of_squares)]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    if inadmissible:
+        scored.verdict = "refit-inadmissible"
+        scored.message = (f"the refit's trajectory is not a solution of the equations on "
+                          f"{inadmissible} (certificate above {NEWTON_ADMISSIBLE:g})")
+    elif scored.ratio <= scored.threshold:
+        scored.verdict = "accepted"
+    else:
+        scored.verdict = "rejected"
+    if log:
+        log(f"  {rewrite.move}{rewrite.steps}: ratio {scored.ratio:.4f} vs threshold "
+            f"{scored.threshold:.4f} -> {scored.verdict}")
+    return scored
+
+
+def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: dict,
+           direction_scan_result: dict | None) -> dict:
+    """One report row, READ from the objects (CLAUDE.md fragile 48)."""
+    rw = scored.rewrite
+    row = {
+        "move": rw.move,
+        "steps": list(rw.steps),
+        "derivation": rw.derivation,
+        "parameters_removed": list(rw.removed),
+        "parameters_added": list(rw.added),
+        "n_removed_per_run": rw.n_removed,
+        "proposed_from": proposed_from,
+        "direction_scan": direction_scan_result,
+        "warm_start": scored.warm_start,
+        "rss_parent": {"reported": evidence.rss_reported, "recomputed": evidence.rss_recomputed,
+                       "total": evidence.rss_total},
+        "rss_child": {"per_run": scored.rss_child,
+                      "total": float(sum(scored.rss_child)) if scored.rss_child else None},
+        "ratio": scored.ratio if np.isfinite(scored.ratio) else None,
+        "ratio_by_run": [c / p for c, p in zip(scored.rss_child, evidence.rss_recomputed)],
+        "n_eff": evidence.n_eff,
+        "n_eff_total": scored.n_eff_total,
+        "n_parameters_parent": evidence.n_parameters,
+        "n_removed": scored.n_removed,
+        "dof": scored.dof,
+        "threshold": scored.threshold,
+        "level": scored.level,
+        "multistart": scored.multistart,
+        "verdict": scored.verdict,
+        "message": scored.message,
+        "child_spec_id": rw.document["spec_id"],
+        "child_n_free_constants": mech_mod.from_document(rw.document).n_constants,
+        "relations": list(rw.relations),
+        "eliminated": dict(rw.eliminated),
+        "rate_law": dict(rw.rate_law),
+    }
+    if scored.results:
+        row["child_fit"] = {
+            "log10_scale": scored.log10_scale,
+            "runs": [{
+                "label": r.label,
+                "constants": list(r.constant_names),
+                "log10_k": [float(v) for v in r.log10_k],
+                "r_squared": float(r.r_squared),
+                "newton_residual_max": (float(r.newton_residual_max)
+                                        if r.newton_residual_max is not None else None),
+                "jacobian_source": r.jacobian_source,
+                "identifiable": [bool(b) for b in r.identifiable],
+                "multistart_total": int(r.multistart_total),
+                "multistart_refused": int(r.multistart_refused),
+                "geometry": r.geometry,
+            } for r in scored.results],
+        }
+    return json.loads(json.dumps(row, default=_jsonable))
+
+
+def _jsonable(value):
+    if isinstance(value, (np.floating, np.integer)):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    raise TypeError(f"not JSON serialisable: {type(value).__name__}")

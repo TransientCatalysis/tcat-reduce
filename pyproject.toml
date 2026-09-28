@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tcat-reduce"
+version = "0.1.0"
+description = "tcat-reduce: reduce a mechanism to the parameters its data can support -- quasi-equilibration, irreversibility and step-merge limits proposed from a fit's flat directions, scored by warm refit, gated by the F-form likelihood ratio; emits the reduced mechanism as a model-spec."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+# The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
+# PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+dependencies = [
+    "tcat-tool-standard>=0.5",
+    "tcat-kinetics>=0.1",
+    "tcat-fit>=0.1",
+]
+
+[project.optional-dependencies]
+# sympy (BSD-3) derives the closed form of a quasi-equilibrated step for the
+# report; the integration is JAX's. Recorded in the project's IP-DILIGENCE.md
+# table (a) in the commit that added it.
+fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8", "sympy>=1.12"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+# The canonical implementation of a declared tool claims the bare name; a competing
+# implementation takes a suffix (tcat-reduce-<lab>) and registers beside it in the
+# hub declaration. tcat-conform takes --as to say which declaration is implemented.
+tcat-reduce = "tcat_reduce.cli:reduce_main"
+
+[project.urls]
+Homepage = "https://github.com/TransientCatalysis/tcat-reduce"
+"Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
+"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "conformance: runs tcat-conform against the installed command",
+    "slow: a real reduction against a real fit; minutes, not seconds",
+]

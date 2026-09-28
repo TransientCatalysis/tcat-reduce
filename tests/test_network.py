@@ -1,0 +1,179 @@
+"""The editing layer: each move is the limit it says it is, and refuses what it is not."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tcat_reduce import network
+
+SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
+ELEY_RIDEAL = SPECS / "model-spec-co-ox-eley-rideal.json"
+
+pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
+
+PARENT_LOG10 = {"k1": 6.6, "k_1": 2.3, "k2": 4.0, "k_2": 0.9, "k3": 3.9, "k_3": 5.4,
+                "k4": 3.6, "k_4": 2.4, "k5": 3.0, "k_5": 1.0}
+
+
+def _parent():
+    return json.loads(PARENT.read_text("utf-8"))
+
+
+def _science(document):
+    """The hashed content of a spec minus its prose: what two specs must share
+    to be one mechanism (spec_id and names are prose to this comparison)."""
+    return {
+        "adsorbates": document["mechanism"]["adsorbates"],
+        "gas": document["mechanism"]["gas"],
+        "steps": [(s["equation"], s["reversible"], s.get("constraint"))
+                  for s in document["mechanism"]["steps"]],
+        "free_parameters": document["free_parameters"],
+        "parameter_transform": document.get("parameter_transform"),
+    }
+
+
+def test_making_step_5_irreversible_then_merging_4_and_5_reproduces_the_eley_rideal_example():
+    """The committed four-step spec was written by hand as 'steps 4 and 5
+    merged; CO2* removed'. The tool re-derives it, which is the test that the
+    merge move means what the hand-written derivation meant."""
+    first = network.make_irreversible(_parent(), 5)
+    assert first.removed == ("k_5",) and first.added == () and first.n_removed == 1
+    second = network.merge_steps(first.document, 4, 5)
+    assert second.removed == ("k_4", "k5") and second.n_removed == 2
+    assert _science(second.document) == _science(json.loads(ELEY_RIDEAL.read_text("utf-8")))
+    assert "CO2*" in second.derivation and "k5 -> inf" in second.derivation
+
+
+def test_the_merged_step_keeps_the_examples_canonical_equation_form():
+    second = network.merge_steps(network.make_irreversible(_parent(), 5).document, 4, 5)
+    assert second.document["mechanism"]["steps"][3]["equation"] == "CO* + O* -> CO2 + 2 *"
+
+
+def test_mergeable_pairs_names_only_a_quasi_steady_intermediate_of_an_irreversible_consumer():
+    assert network.mergeable_pairs(_parent()) == []                 # S5 is reversible
+    assert network.mergeable_pairs(network.make_irreversible(_parent(), 5).document) \
+        == [(4, 5, "CO2*")]
+
+
+def test_merge_refuses_an_intermediate_with_a_second_producer_or_consumer():
+    doc = network.make_irreversible(_parent(), 5).document
+    doc["mechanism"]["steps"].append({"equation": "CO2* + * -> CO* + O*", "reversible": False})
+    doc["free_parameters"].append({"name": "k6", "bounds": [-8, 13]})
+    assert network.mergeable_pairs(doc) == []
+    with pytest.raises(ValueError, match="do not share an intermediate"):
+        network.merge_steps(doc, 4, 5)
+
+
+def test_merge_renumbers_the_constants_after_the_consumer_and_records_the_map():
+    """Merging 1 and 2 through a synthetic intermediate shifts every later name."""
+    doc = _parent()
+    # Make S2 the ONLY consumer of CO*, irreversibly, so (1, 2, CO*) is
+    # mergeable; the chemistry is nonsense, the bookkeeping is the point.
+    doc["mechanism"]["steps"][1] = {"equation": "CO* + * -> O2* + *", "reversible": False,
+                                    "name": "synthetic"}
+    doc["mechanism"]["steps"][3] = {"equation": "O2* + O* -> CO2* + *", "reversible": False,
+                                    "name": "synthetic too"}
+    doc["free_parameters"] = [p for p in doc["free_parameters"] if p["name"] not in ("k_2", "k_4")]
+    pairs = network.mergeable_pairs(doc)
+    assert (1, 2, "CO*") in pairs
+    rw = network.merge_steps(doc, 1, 2)
+    assert rw.renamed == {"k1": "k1", "k3": "k2", "k_3": "k_2", "k4": "k3", "k5": "k4", "k_5": "k_4"}
+    assert rw.removed == ("k_1", "k2")
+    assert [p["name"] for p in rw.document["free_parameters"]] == ["k1", "k2", "k_2", "k3", "k4", "k_4"]
+    warm = rw.warm_start(PARENT_LOG10)
+    assert warm["k2"] == PARENT_LOG10["k3"] and warm["k_4"] == PARENT_LOG10["k_5"]
+
+
+def test_the_equilibrate_warm_start_is_the_parents_log10_ratio():
+    rw = network.equilibrate(_parent(), 3)
+    warm = rw.warm_start(PARENT_LOG10)
+    assert warm["K3"] == pytest.approx(3.9 - 5.4)
+    assert set(warm) == {"k1", "k_1", "k2", "k_2", "K3", "k4", "k_4", "k5", "k_5"}
+    assert warm["k4"] == 3.6
+    assert rw.removed == ("k3", "k_3") and rw.added == ("K3",) and rw.n_removed == 1
+
+
+def test_K_bounds_are_the_projection_of_the_parents_box_and_units_are_the_ratio():
+    rw = network.equilibrate(_parent(), 1)
+    entry = next(p for p in rw.document["free_parameters"] if p["name"] == "K1")
+    # k1 in [-8, 8.5], k_1 in [-8, 13]: K1 = k1 - k_1 in [-8 - 13, 8.5 + 8].
+    assert entry["bounds"] == [-21.0, 16.5]
+    assert entry["units"] == "log10(1/mol_frac)"
+    names = [p["name"] for p in rw.document["free_parameters"]]
+    assert names == ["K1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "k5", "k_5"]
+    surface = network.equilibrate(_parent(), 3)
+    assert next(p for p in surface.document["free_parameters"] if p["name"] == "K3")["units"] == "log10(1)"
+
+
+def test_equilibrate_and_irreversible_refuse_an_irreversible_or_constrained_step():
+    doc = _parent()
+    doc["mechanism"]["steps"][3]["reversible"] = False
+    with pytest.raises(ValueError, match="irreversible"):
+        network.equilibrate(doc, 4)
+    with pytest.raises(ValueError, match="irreversible"):
+        network.make_irreversible(doc, 4)
+    doc = _parent()
+    doc["mechanism"]["steps"][0]["constraint"] = {"kind": "equilibrated"}
+    with pytest.raises(ValueError, match="already carries"):
+        network.equilibrate(doc, 1)
+
+
+def test_a_rewrite_never_carries_the_parents_lineage_or_artifact_stamp():
+    doc = _parent()
+    doc["extensions"] = {"artifact_id": "spec-x-2026-09-28-abcdef"}
+    doc["provenance"] = "spec-x-2026-09-28-abcdef"
+    for rw in (network.equilibrate(doc, 1), network.make_irreversible(doc, 1)):
+        assert "derived_from" not in rw.document and "derivation" not in rw.document
+        assert "provenance" not in rw.document and "extensions" not in rw.document
+
+
+def test_the_sympy_elimination_takes_the_physical_root_of_a_quadratic_relation():
+    rw = network.equilibrate(_parent(), 3)
+    expr = rw.eliminated["theta_O_s"]
+    assert expr.startswith("sqrt(K3)"), expr           # the +sqrt branch, not -sqrt
+
+
+def test_the_sympy_rate_law_of_an_equilibrated_step_matches_the_dae_integrator_numerically():
+    """The closed form sympy prints beside the constraint and the DAE the
+    integrator solves are two statements of one model: on the DAE trajectory
+    the eliminated coverage equals sympy's expression of the others."""
+    jnp = pytest.importorskip("jax.numpy")
+    import sympy as sp
+
+    from tcat_kinetics import integrate as it
+    from tcat_kinetics import mechanism as mech_mod
+
+    for pos in (1, 3, 5):
+        rw = network.equilibrate(_parent(), pos)
+        child = mech_mod.from_document(rw.document)
+        (target, expr), = rw.eliminated.items()
+        symbols = sorted(sp.sympify(expr).free_symbols, key=str)
+        f = sp.lambdify(symbols, sp.sympify(expr), "numpy")
+        warm = rw.warm_start(PARENT_LOG10)
+        k = 10.0 ** jnp.asarray([warm[n] for n in child.constant_names])
+        n = 401
+        co = 0.01 + 0.004 * np.sign(np.sin(np.arange(n) * 0.05))
+        y = jnp.asarray(np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)]))
+        integrate, _ = it.compile_integrator(child)
+        traj, worst = integrate(k, y, 0.05, jnp.zeros(4))
+        assert float(worst) < 1e-9
+        traj = np.asarray(traj)[1:]
+        columns = {f"theta_{a.replace('*', '_s')}": traj[:, i] for i, a in enumerate(child.adsorbates)}
+        columns.update({"y_CO": np.asarray(y)[1:, 0], "y_O2": np.asarray(y)[1:, 1],
+                        "y_CO2": np.asarray(y)[1:, 2], f"K{pos}": float(10 ** warm[f"K{pos}"])})
+        predicted = f(*[columns[str(s)] for s in symbols])
+        got = columns[target]
+        assert np.max(np.abs(predicted - got)) < 1e-9, (pos, np.max(np.abs(predicted - got)))
+
+
+def test_apply_dispatches_by_move_name_and_refuses_an_unknown_one():
+    assert network.apply(_parent(), "equilibrate", (2,)).move == "equilibrate"
+    assert network.apply(_parent(), "irreversible", (2,)).move == "irreversible"
+    with pytest.raises(ValueError, match="unknown move"):
+        network.apply(_parent(), "remove", (2,))
