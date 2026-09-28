@@ -201,23 +201,17 @@ def _reduce(ctx: RunContext) -> None:
             break
         ctx.log(f"{len(candidates)} candidate(s): "
                 + ", ".join(f"{c.move}{c.steps}" for c in candidates))
-        rows, scored_all = [], []
+        rows, rewrites, kept = [], [], []
         for candidate in candidates:
             try:
-                rewrite = network.apply(document, candidate.move, candidate.steps)
+                rewrites.append(network.apply(document, candidate.move, candidate.steps))
+                kept.append(candidate)
             except ValueError as exc:
                 rows.append({"move": candidate.move, "steps": list(candidate.steps),
                              "proposed_from": candidate.proposed_from,
                              "verdict": "rewrite-refused", "message": str(exc)})
                 ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
-                continue
-            scan = None
-            if candidate.proposed_from.get("kind") == "flat_direction":
-                scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
-            scored = score.score_candidate(rewrite, evidence, log=ctx.log)
-            scored_all.append(scored)
-            rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
-                                     direction_scan_result=scan))
+        scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
             if not rungs:
@@ -225,6 +219,17 @@ def _reduce(ctx: RunContext) -> None:
             stop_reason = "no candidate of the last accepted rung could be refitted"
             break
         best = min(scorable, key=lambda s: s.ratio)
+        # The winner's intervals and geometry come from a GUARDED refit; the
+        # scoring fits carry none, by design.
+        best = score.refit_with_guards(best, evidence)
+        ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
+                f"ratio {best.ratio:.4f} -> {best.verdict}")
+        for candidate, scored in zip(kept, scored_all):
+            scan = None
+            if candidate.proposed_from.get("kind") == "flat_direction":
+                scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
+            rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
+                                     direction_scan_result=scan))
         rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
                       "unsupported_limits": unsupported,
                       "chosen": {"move": best.rewrite.move, "steps": list(best.rewrite.steps),

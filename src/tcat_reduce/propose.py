@@ -88,6 +88,24 @@ def proposals_for_loadings(document: dict, loadings: dict[str, float], source: d
     # Cross-step first: an equilibrated step's K and its consumer's k loaded with
     # OPPOSITE signs at comparable weight is the product K_i k_j, and `lump` is
     # that limit. Consumed here so the two steps are not then read one by one.
+    # Quasi-steady intermediate (Briggs-Haldane): the constants that CONSUME X --
+    # the producer's reverse and the consumer's forward -- loaded together with
+    # the SAME sign is the fast-intermediate limit at fixed ratio; qss(X) is
+    # that limit, and it is read before the per-step rules consume the pair.
+    from . import qss as _qss
+
+    for (species, p_, c_) in _qss.qss_candidates(document):
+        rev = by_step.get(p_, {}).get("reverse")
+        kj = by_step.get(c_, {}).get("forward")
+        if rev is None or kj is None or rev * kj <= 0:
+            continue
+        ratio = abs(rev / kj)
+        if COMOVING_RATIO[0] <= ratio <= COMOVING_RATIO[1]:
+            candidates.append(Candidate("qss", (p_, c_),
+                                        source | {"loadings": {f"k_{p_}": rev, f"k{c_}": kj},
+                                                  "species": species}))
+            by_step[p_].pop("reverse", None)
+            by_step.pop(c_, None)
     lumpable = {(p, c) for p, c, _x in network.lumpable_pairs(document)}
     for (p_, c_) in sorted(lumpable):
         K = by_step.get(p_, {}).get("equilibrium")

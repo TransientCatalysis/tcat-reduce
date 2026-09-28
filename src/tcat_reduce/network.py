@@ -50,17 +50,20 @@ import sympy as sp
 
 from tcat_kinetics import mechanism as mech_mod
 
-MOVES = ("equilibrate", "irreversible", "merge", "lump")
+MOVES = ("equilibrate", "irreversible", "merge", "lump", "qss")
 
-_NAME = re.compile(r"^(k|k_|K)(\d+)$")
+_NAME = re.compile(r"^(k|k_|K|Q)(\d+)([a-z]?)$")
 
 
 def constant_step(name: str) -> tuple[int, str] | None:
-    """`k3` -> (3, 'forward'); `k_3` -> (3, 'reverse'); `K3` -> (3, 'equilibrium')."""
+    """`k3` -> (3, 'forward'); `k_3` -> (3, 'reverse'); `K3` -> (3, 'equilibrium');
+    `Q4a` -> (4, 'denominator')."""
     m = _NAME.match(name)
     if not m:
         return None
-    kind = {"k": "forward", "k_": "reverse", "K": "equilibrium"}[m.group(1)]
+    kind = {"k": "forward", "k_": "reverse", "K": "equilibrium", "Q": "denominator"}[m.group(1)]
+    if kind != "denominator" and m.group(3):
+        return None
     return int(m.group(2)), kind
 
 
@@ -111,6 +114,10 @@ class Rewrite:
                 producer, consumer = self.steps
                 out[name] = (float(parent_log10[f"K{producer}"])
                              + float(parent_log10[f"k{consumer}"]))
+            elif self.move == "qss" and kind == "denominator":
+                producer, consumer = self.steps
+                out[name] = (float(parent_log10[f"k_{producer}"])
+                             - float(parent_log10[f"k{consumer}"]))
         return out
 
 
@@ -575,6 +582,12 @@ def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
     if move == "lump":
         p, c = steps
         return lump_steps(document, p, c)
+    if move == "qss":
+        from . import qss as _qss
+
+        p, c = steps
+        species = next(x for x, pp, cc in _qss.qss_candidates(document) if (pp, cc) == (p, c))
+        return _qss.qss_lump(document, species)
     raise ValueError(f"unknown move {move!r}; moves are {MOVES}")
 
 

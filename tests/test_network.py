@@ -240,3 +240,73 @@ def test_an_equilibrated_producer_is_lumpable_and_never_mergeable():
     assert network.lumpable_pairs(doc) == [(4, 5, "CO2*")]
     with pytest.raises(ValueError, match="do not share an intermediate"):
         network.merge_steps(doc, 4, 5)
+
+
+# ------------------------------------------------- qss (Briggs-Haldane)
+
+def _rung_irr5():
+    """S5 irreversible, S4 reversible and kinetic: CO2* is a Briggs-Haldane intermediate."""
+    return network.make_irreversible(_parent(), 5).document
+
+
+def test_qss_candidates_names_a_single_producer_single_consumer_intermediate():
+    from tcat_reduce import qss
+
+    assert qss.qss_candidates(_parent()) == []                       # S5 reversible: two producers of CO2*
+    assert qss.qss_candidates(_rung_irr5()) == [("CO2*", 4, 5)]
+    assert qss.qss_candidates(_rung3()) == []                        # S4 equilibrated: lump's case
+
+
+def test_the_quasi_steady_lump_writes_the_briggs_haldane_denominator_and_sympy_certifies_it():
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_rung_irr5(), "CO2*")
+    step = rw.document["mechanism"]["steps"][3]
+    assert step["equation"] == "CO* + O* -> CO2 + 2 *" and step["reversible"] is False
+    block = step["rate_law"]["denominator"]
+    assert block["constant_term"] == 1.0
+    assert block["terms"] == [{"constant": "Q4a", "factors": {"*": 1},
+                               "ratio_of": {"numerator": "k_4", "denominator": "k5"}}]
+    assert "site_exponent" not in step["rate_law"]
+    assert rw.removed == ("k_4", "k5") and rw.added == ("Q4a",) and rw.n_removed == 1
+    assert [p["name"] for p in rw.document["free_parameters"]] == ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "Q4a"]
+    assert "could not certify" not in rw.derivation
+    assert "theta_CO2_s" in rw.eliminated
+
+
+def test_the_quasi_steady_constants_warm_start_is_the_parents_log10_ratio_and_its_box_the_difference():
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_rung_irr5(), "CO2*")
+    warm = rw.warm_start({"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
+                          "k4": 4.0, "k_4": 4.5, "k5": 3.0})
+    assert warm["Q4a"] == pytest.approx(1.5) and warm["k4"] == 4.0 and "k5" not in warm
+    q = next(p for p in rw.document["free_parameters"] if p["name"] == "Q4a")
+    assert q["bounds"] == [-21.0, 21.0] and q["units"] == "log10(1)"
+
+
+def test_the_quasi_steady_child_validates_and_integrates_on_the_plain_path():
+    jnp = pytest.importorskip("jax.numpy")
+    from tcat_data import validate_model_spec
+    from tcat_kinetics import integrate as it
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_rung_irr5(), "CO2*")
+    assert validate_model_spec(rw.document).ok
+    child = mech_mod.from_document(rw.document)
+    warm = rw.warm_start({"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
+                          "k4": 4.0, "k_4": 4.5, "k5": 3.0})
+    integrate, _ = it.compile_integrator(child)
+    n = 401
+    co = 0.01 + 0.004 * np.sign(np.sin(np.arange(n) * 0.05))
+    y = jnp.asarray(np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)]))
+    traj, worst = integrate(10.0 ** jnp.asarray([warm[k] for k in child.constant_names]), y, 0.05, jnp.zeros(3))
+    assert float(worst) < 1e-9 and float(traj.min()) > -1e-8
+
+
+def test_qss_refuses_an_intermediate_that_is_not_a_single_pair():
+    from tcat_reduce import qss
+
+    with pytest.raises(ValueError, match="candidates here"):
+        qss.qss_lump(_parent(), "CO2*")

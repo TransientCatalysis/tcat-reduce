@@ -42,6 +42,13 @@ from tcat_fit import threshold as _threshold
 from .network import Rewrite
 
 LEVEL = 0.95
+#: Evaluations per scoring fit. A candidate starts at the embedding point, where
+#: the child already reproduces the parent's residual in the limit, so the
+#: refit is a local polish; the parent's own budget (300-600) is for cold starts.
+SCORE_MAX_NFEV = 150
+#: Candidates are refitted in separate processes -- JAX on CPU leaves most cores
+#: idle on these small solves, and the candidates are independent.
+SCORE_WORKERS = 4
 #: Random starts beside the embedding seed. ONE, measured: a start costs ~20 s
 #: per run on B29 and a candidate carries the fitter's full post-fit guards, so
 #: three random starts put a rung at an hour; the seed is the start that means
@@ -243,11 +250,14 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored.threshold = _threshold.f_form_threshold(
         scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
     try:
+        # Residual only: the guards (audit, rise test, geometry) are what makes a
+        # fit cost 84 s a temperature, and a candidate needs none of them -- the
+        # WINNER is refitted with the guards on before anything reads an interval.
         results, log10_scale = _fit.fit_campaign(
             child, evidence.runs, n_multistart=multistart,
-            max_nfev=int(settings.get("max_nfev", 400)),
+            max_nfev=min(int(settings.get("max_nfev", 400)), SCORE_MAX_NFEV),
             censoring=settings.get("censoring", "ignore"),
-            seeds=seeds, solver=settings.get("solver"))
+            seeds=seeds, solver=settings.get("solver"), guards=False)
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         scored.verdict = "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -274,6 +284,66 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
         log(f"  {rewrite.move}{rewrite.steps}: ratio {scored.ratio:.4f} vs threshold "
             f"{scored.threshold:.4f} -> {scored.verdict}")
     return scored
+
+
+def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
+                      multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
+    """The winner's guarded refit, from its own scored optimum: the evidence a
+    further rung reads (geometry, identifiability) and the report's intervals."""
+    child = scored.child
+    seeds = [np.concatenate([r.log10_k, [scored.log10_scale]]) for r in scored.results]
+    results, log10_scale = _fit.fit_campaign(
+        child, evidence.runs, n_multistart=multistart,
+        max_nfev=int(evidence.settings.get("max_nfev", 400)),
+        censoring=evidence.settings.get("censoring", "ignore"),
+        seeds=seeds, solver=evidence.settings.get("solver"), guards=True)
+    scored.results = list(results)
+    scored.log10_scale = float(log10_scale)
+    scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    return scored
+
+
+def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: float = LEVEL,
+                              multistart: int = SCORE_MULTISTART, workers: int = SCORE_WORKERS,
+                              log=None) -> list[ScoredCandidate]:
+    """`score_candidate` over every rewrite, in worker processes.
+
+    Each worker imports JAX afresh and compiles its own mechanism, which is
+    cheaper than the serial wall time it replaces. Results come back in order.
+    Falls back to serial when a pool cannot be started (a sandboxed runner).
+    """
+    import concurrent.futures as cf
+
+    if workers <= 1 or len(rewrites) <= 1:
+        return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
+                for rw in rewrites]
+    try:
+        ctx = __import__("multiprocessing").get_context("spawn")
+        with cf.ProcessPoolExecutor(max_workers=min(workers, len(rewrites)), mp_context=ctx) as pool:
+            futures = [pool.submit(_score_in_worker, rw, evidence, level, multistart)
+                       for rw in rewrites]
+            scored = [f.result() for f in futures]
+    except (OSError, RuntimeError, cf.BrokenExecutor) as exc:
+        if log:
+            log(f"  parallel scoring unavailable ({type(exc).__name__}); scoring serially")
+        return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
+                for rw in rewrites]
+    if log:
+        for s_ in scored:
+            log(f"  {s_.rewrite.move}{s_.rewrite.steps}: ratio {s_.ratio:.4f} vs threshold "
+                f"{s_.threshold:.4f} -> {s_.verdict}" if np.isfinite(s_.ratio)
+                else f"  {s_.rewrite.move}{s_.rewrite.steps}: {s_.verdict}: {s_.message}")
+    return scored
+
+
+def _score_in_worker(rewrite, evidence, level, multistart):
+    # The residual closures are not picklable; rebuild them in the worker.
+    evidence = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
+                              log10=evidence.log10, log10_scale=evidence.log10_scale,
+                              rss_reported=evidence.rss_reported,
+                              rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
+    return score_candidate(rewrite, evidence, level=level, multistart=multistart)
 
 
 def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: dict,

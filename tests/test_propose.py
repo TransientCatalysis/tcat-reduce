@@ -101,3 +101,12 @@ def test_an_opposite_sign_loading_on_an_equilibrium_constant_and_its_consumers_r
     # Same sign is the ratio, not the product: no lump, and each step is read on its own.
     found, extra = propose.proposals_for_loadings(doc, {"K4": 1.0, "k5": 0.99}, {})
     assert ("lump", (4, 5)) not in _keys(found)
+
+
+def test_same_sign_loading_on_an_intermediates_consumers_proposes_qss():
+    doc = network.make_irreversible(_parent(), 5).document
+    found, extra = propose.proposals_for_loadings(doc, {"k5": 1.0, "k_4": 0.9}, {})
+    assert _keys(found) == [("qss", (4, 5))] and found[0].proposed_from["species"] == "CO2*"
+    # Opposite signs are not the fast-intermediate limit: read step by step instead.
+    found, _ = propose.proposals_for_loadings(doc, {"k5": 1.0, "k_4": -0.9}, {})
+    assert ("qss", (4, 5)) not in _keys(found)
