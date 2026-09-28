@@ -318,15 +318,21 @@ def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: floa
     if workers <= 1 or len(rewrites) <= 1:
         return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
                 for rw in rewrites]
+    # The residual closures are not picklable and a worker rebuilds them; ship
+    # the evidence without them.
+    portable = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
+                              log10=evidence.log10, log10_scale=evidence.log10_scale,
+                              rss_reported=evidence.rss_reported,
+                              rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
     try:
         ctx = __import__("multiprocessing").get_context("spawn")
         with cf.ProcessPoolExecutor(max_workers=min(workers, len(rewrites)), mp_context=ctx) as pool:
-            futures = [pool.submit(_score_in_worker, rw, evidence, level, multistart)
+            futures = [pool.submit(_score_in_worker, rw, portable, level, multistart)
                        for rw in rewrites]
             scored = [f.result() for f in futures]
-    except (OSError, RuntimeError, cf.BrokenExecutor) as exc:
+    except Exception as exc:                          # noqa: BLE001 -- serial is always available
         if log:
-            log(f"  parallel scoring unavailable ({type(exc).__name__}); scoring serially")
+            log(f"  parallel scoring unavailable ({type(exc).__name__}: {exc}); scoring serially")
         return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
                 for rw in rewrites]
     if log:
@@ -338,11 +344,6 @@ def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: floa
 
 
 def _score_in_worker(rewrite, evidence, level, multistart):
-    # The residual closures are not picklable; rebuild them in the worker.
-    evidence = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
-                              log10=evidence.log10, log10_scale=evidence.log10_scale,
-                              rss_reported=evidence.rss_reported,
-                              rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
     return score_candidate(rewrite, evidence, level=level, multistart=multistart)
 
 
