@@ -49,6 +49,15 @@ MAX_CANDIDATES = 4
 #: Loadings on k_i and k_-i count as "comparable" inside this ratio band.
 COMOVING_RATIO = (0.5, 2.0)
 
+#: `irreversible(i)` sets k_-i -> 0, i.e. K_i -> inf for that step alone, which
+#: breaks the cycle constraint prod K_i = K_overall that thermodynamic closure
+#: enforces. In an unconstrained per-temperature fit the violation is invisible
+#: and the gate lets it through (it did, twice, on the notebook's first ladder).
+#: OFF by default from 2026-09-28 (PI): a lone reverse loading is recorded as an
+#: unsupported limit naming the consistent alternatives -- equilibrate the step,
+#: or reduce on a closure-constrained specification where the reverse is derived.
+PROPOSE_IRREVERSIBLE = False
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -141,7 +150,14 @@ def proposals_for_loadings(document: dict, loadings: dict[str, float], source: d
                                              "what the data does not see, at fixed product"})
                 continue
         if r is not None and (f is None or abs(f) < abs(r) / COMOVING_RATIO[1]):
-            candidates.append(Candidate("irreversible", (i,), source | {"loadings": load}))
+            if PROPOSE_IRREVERSIBLE:
+                candidates.append(Candidate("irreversible", (i,), source | {"loadings": load}))
+            else:
+                unsupported.append({"step": i, "loadings": load, "source": source,
+                                    "limit": f"k_{i} -> 0 (irreversible step {i}) would set K{i} "
+                                             "-> inf alone and break thermodynamic closure; not "
+                                             "proposed by default -- equilibrate the step, or reduce "
+                                             "on a closure-constrained specification"})
             continue
         if f is not None:
             if not step.get("reversible") and i in pairs:

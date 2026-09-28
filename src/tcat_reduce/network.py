@@ -149,6 +149,24 @@ def _strip_lineage(child: dict) -> None:
             del child["extensions"]
 
 
+def record_lineage(child: dict, renamed: dict, added: dict) -> None:
+    """Write `extensions.parameter_lineage`: how each child constant relates to
+    the parent's -- `{"kind": "same"|"ratio"|"product", "of": [...]}`.
+
+    Unhashed (extensions is the designated prose slot) and ignored by
+    validation; read by `tcat-fit`'s anchor seeding so a child starts at the
+    EMBEDDING POINT under any move. Found necessary on the notebook's rung 4: a
+    lumped constant (K4 k5) had no rule, was seeded at its lower bound, and the
+    anchored refit landed at R2 -0.5 while the tool's own scoring fit sat at
+    the parent's residual.
+    """
+    lineage = {}
+    for parent_name, child_name in renamed.items():
+        lineage[child_name] = {"kind": "same", "of": [parent_name]}
+    lineage.update(added)
+    child.setdefault("extensions", {})["parameter_lineage"] = lineage
+
+
 def _require_plain_reversible(step: dict, number: int, move: str) -> None:
     if not step.get("reversible"):
         raise ValueError(
@@ -245,6 +263,7 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     child["name"] = f"{document.get('name', document['spec_id'])}; step {i} quasi-equilibrated"
     child_mech = mech_mod.from_document(child)
     renamed = {n: n for n in parent.constant_names if n not in (f"k{i}", f"k_{i}")}
+    record_lineage(child, renamed, {f"K{i}": {"kind": "ratio", "of": [f"k{i}", f"k_{i}"]}})
     relations, eliminated, rate_law = symbolic_reduction(child)
     derivation = (f"quasi-equilibrium limit of step {i} ({step.get('name', step['equation'])}): "
                   f"k{i}, k_{i} -> inf at fixed K{i} = k{i}/k_{i}; "
@@ -269,6 +288,7 @@ def make_irreversible(document: dict, step_number: int) -> Rewrite:
     child["name"] = f"{document.get('name', document['spec_id'])}; step {i} irreversible"
     child_mech = mech_mod.from_document(child)
     renamed = {n: n for n in parent.constant_names if n != f"k_{i}"}
+    record_lineage(child, renamed, {})
     derivation = (f"irreversibility limit of step {i} ({step.get('name', step['equation'])}): "
                   f"k_{i} -> 0; {parent.n_constants} -> {child_mech.n_constants} free constants")
     return Rewrite(move="irreversible", steps=(i,), document=child, derivation=derivation,
@@ -391,6 +411,7 @@ def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     assert child_mech.constant_names == tuple(renamed[n] for n in parent.constant_names
                                               if n in renamed), (
         "merge renumbering disagrees with the parser's packing order")
+    record_lineage(child, renamed, {})
     derivation = (f"quasi-steady-state limit of {x_name}: k{consumer} -> inf, steps {producer} "
                   f"({p['name']}) and {consumer} ({c['name']}) merged into '{equation}', "
                   f"{x_name} removed; {parent.n_constants} -> {child_mech.n_constants} free constants")
@@ -544,6 +565,8 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     child_mech = mech_mod.from_document(child)
     assert child_mech.constant_names == tuple(p_["name"] for p_ in params), (
         child_mech.constant_names, [p_["name"] for p_ in params])
+    record_lineage(child, renamed, {f"k{producer}": {"kind": "product",
+                                                     "of": [f"K{producer}", f"k{consumer}"]}})
     derivation = (f"fixed-product limit of the equilibrated step {producer} ({p['name']}) and step "
                   f"{consumer} ({c['name']}): K{producer} -> 0, k{consumer} -> inf at fixed "
                   f"K{producer} k{consumer}; {x_name} removed, one step '{equation}' with rate ~ "

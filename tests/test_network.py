@@ -130,7 +130,9 @@ def test_a_rewrite_never_carries_the_parents_lineage_or_artifact_stamp():
     doc["provenance"] = "spec-x-2026-09-28-abcdef"
     for rw in (network.equilibrate(doc, 1), network.make_irreversible(doc, 1)):
         assert "derived_from" not in rw.document and "derivation" not in rw.document
-        assert "provenance" not in rw.document and "extensions" not in rw.document
+        assert "provenance" not in rw.document
+        # extensions carries only the child's OWN lineage of constants, never the parent's stamp
+        assert set(rw.document["extensions"]) == {"parameter_lineage"}
 
 
 def test_the_sympy_elimination_takes_the_physical_root_of_a_quadratic_relation():
@@ -310,3 +312,16 @@ def test_qss_refuses_an_intermediate_that_is_not_a_single_pair():
 
     with pytest.raises(ValueError, match="candidates here"):
         qss.qss_lump(_parent(), "CO2*")
+
+
+def test_every_rewrite_records_its_constants_lineage_for_the_fitters_seed():
+    from tcat_reduce import qss
+
+    assert network.equilibrate(_parent(), 4).document["extensions"]["parameter_lineage"]["K4"] == \
+        {"kind": "ratio", "of": ["k4", "k_4"]}
+    assert network.lump_steps(_rung3(), 4, 5).document["extensions"]["parameter_lineage"]["k4"] == \
+        {"kind": "product", "of": ["K4", "k5"]}
+    assert qss.qss_lump(_rung_irr5(), "CO2*").document["extensions"]["parameter_lineage"]["Q4a"] == \
+        {"kind": "ratio", "of": ["k_4", "k5"]}
+    merged = network.merge_steps(network.make_irreversible(_parent(), 5).document, 4, 5)
+    assert merged.document["extensions"]["parameter_lineage"]["k4"] == {"kind": "same", "of": ["k4"]}

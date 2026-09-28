@@ -35,12 +35,18 @@ def test_an_opposite_sign_pair_is_recorded_as_an_unsupported_limit():
     assert found == [] and len(extra) == 1 and "ratio" in extra[0]["limit"]
 
 
-def test_a_reverse_only_loading_proposes_irreversible():
+def test_a_reverse_only_loading_is_recorded_not_proposed_because_it_breaks_closure():
+    """k_-i -> 0 sets K_i -> inf for one step alone; off by default (PI, 2026-09-28)."""
     found, extra = propose.proposals_for_loadings(_parent(), {"k_2": 1.0}, {})
-    assert _keys(found) == [("irreversible", (2,))]
-    # Dominant reverse with a small forward loading reads the same way.
-    found, _ = propose.proposals_for_loadings(_parent(), {"k_2": 1.0, "k2": 0.3}, {})
-    assert _keys(found) == [("irreversible", (2,))]
+    assert found == [] and "thermodynamic closure" in extra[0]["limit"]
+    found, extra = propose.proposals_for_loadings(_parent(), {"k_2": 1.0, "k2": 0.3}, {})
+    assert found == [] and "k_2 -> 0" in extra[0]["limit"]
+
+
+def test_irreversible_can_be_switched_on_deliberately(monkeypatch):
+    monkeypatch.setattr(propose, "PROPOSE_IRREVERSIBLE", True)
+    found, extra = propose.proposals_for_loadings(_parent(), {"k_2": 1.0}, {})
+    assert _keys(found) == [("irreversible", (2,))] and extra == []
 
 
 def test_a_forward_only_loading_with_a_qss_partner_proposes_merge_else_records_an_unsupported_limit():
@@ -64,7 +70,8 @@ def test_a_constrained_or_equilibrated_step_is_never_proposed():
         assert found == [] and "thermodynamic_closure" in extra[0]["limit"]
 
 
-def test_one_direction_can_propose_several_moves_and_the_scale_is_ignored():
+def test_one_direction_can_propose_several_moves_and_the_scale_is_ignored(monkeypatch):
+    monkeypatch.setattr(propose, "PROPOSE_IRREVERSIBLE", True)
     found, _ = propose.proposals_for_loadings(
         _parent(), {"log10_k1": 0.9, "log10_k_1": 1.0, "log10_k_2": 0.8, "log10_scale": 0.5}, {})
     assert _keys(found) == [("equilibrate", (1,)), ("irreversible", (2,))]
@@ -77,16 +84,16 @@ def test_candidates_from_report_reads_the_flattest_direction_first_and_deduplica
     ]}
     ensemble = {"identifiability": {"not_identifiable": ["log10_k_5", "log10_k_2"]}}
     found, extra = propose.candidates_from_report(_parent(), report, ensemble)
-    assert _keys(found) == [("equilibrate", (3,)), ("irreversible", (2,)), ("irreversible", (5,))]
+    assert _keys(found) == [("equilibrate", (3,))]
     assert found[0].proposed_from == {"kind": "flat_direction", "run": "a", "index": 1,
                                       "loadings": {"forward": 1.0, "reverse": 0.9}}
-    assert found[2].proposed_from["kind"] == "not_identifiable"
-    assert extra == []
+    # the lone reverses are recorded, once per source, never proposed
+    assert {u["step"] for u in extra} == {2, 5} and all("closure" in u["limit"] for u in extra)
 
 
 def test_the_candidate_cap_is_the_methods_constant():
     report = {"runs": [{"label": "a", "geometry": {"flat_directions": [
-        {f"k_{i}": 1.0} for i in range(1, 6)] + [{"k1": 1.0, "k_1": 1.0}, {"k2": 1.0, "k_2": 1.0}]}}]}
+        {f"k{i}": 1.0, f"k_{i}": 1.0} for i in range(1, 6)]}}]}
     found, _ = propose.candidates_from_report(_parent(), report)
     assert len(found) == propose.MAX_CANDIDATES == 4
     found, _ = propose.candidates_from_report(_parent(), report, max_candidates=2)

@@ -206,6 +206,9 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
     assert child_mech.constant_names == tuple(e["name"] for e in params), (
         child_mech.constant_names, [e["name"] for e in params])
     added = (q_name,) if q_name else ()
+    network.record_lineage(child, renamed,
+                           {q_name: {"kind": "ratio", "of": [f"k_{producer}", f"k{consumer}"]}}
+                           if q_name else {})
 
     # ---- sympy: derive, and certify the structure ------------------------------
     relation, eliminated, law = symbolic_qss(document, species)
