@@ -20,6 +20,11 @@ what makes the child comparable with the parent through the same fitter:
     merge(i, j)       k_j -> inf, X the intermediate    X is quasi-steady at zero and
                       produced only by i, consumed      steps i and j become one
                       only by irreversible j
+    lump(i, j)        K_i -> 0, k_j -> inf at fixed      X, produced by EQUILIBRATED i and
+                      product K_i k_j                    consumed only by irreversible j, is
+                                                         removed; one step with rate
+                                                         ~ theta_*^(sites released by i)
+                                                         carrying the product as its constant
 
 They are Maiwald et al. 2016's reduction classes for a mass-action network. The
 fourth ("remove the step", k_i -> 0 alone) is not a move here: the child would
@@ -45,7 +50,7 @@ import sympy as sp
 
 from tcat_kinetics import mechanism as mech_mod
 
-MOVES = ("equilibrate", "irreversible", "merge")
+MOVES = ("equilibrate", "irreversible", "merge", "lump")
 
 _NAME = re.compile(r"^(k|k_|K)(\d+)$")
 
@@ -102,6 +107,10 @@ class Rewrite:
             step, kind = constant_step(name)
             if kind == "equilibrium":
                 out[name] = float(parent_log10[f"k{step}"]) - float(parent_log10[f"k_{step}"])
+            elif self.move == "lump":
+                producer, consumer = self.steps
+                out[name] = (float(parent_log10[f"K{producer}"])
+                             + float(parent_log10[f"k{consumer}"]))
         return out
 
 
@@ -381,6 +390,175 @@ def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
                    relations=symbolic_reduction(child)[0])
 
 
+def lumpable_pairs(document: dict) -> list[tuple[int, int, str]]:
+    """(equilibrated producer, irreversible consumer, intermediate) triples for `lump`.
+
+    The same shape as `mergeable_pairs`, with the producer QUASI-EQUILIBRATED: its
+    K and the consumer's k then appear only as a product in the observable (the
+    intermediate's coverage is K times the producer's reactant activities over
+    the sites it releases), which is the cross-step ridge a fit reports as
+    opposite-sign loadings on K_i and k_j.
+    """
+    mech = mech_mod.from_document(document)
+    out = []
+    for a, name in enumerate(mech.adsorbates):
+        producers = [s for s in mech.steps if a in s["products"] and a not in s["reactants"]]
+        consumers = [s for s in mech.steps if a in s["reactants"] and a not in s["products"]]
+        if len(producers) != 1 or len(consumers) != 1:
+            continue
+        p, c = producers[0], consumers[0]
+        if p is c or p["equilibrium_index"] is None or c["reversible"] or c["constraint"]:
+            continue
+        if p["products"][a] != 1 or c["reactants"][a] != 1:
+            continue
+        if p["gas_reactant"] and c["gas_reactant"]:
+            continue
+        if p["gas_product"] and c["gas_product"]:
+            continue
+        out.append((p["step_number"], c["step_number"], name))
+    return out
+
+
+def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
+    """K_producer -> 0, k_consumer -> inf at fixed product: the intermediate is gone.
+
+    With the producer at equilibrium, theta_X = K Pf_p / (rest of Pr_p), so the
+    consumer's rate is k K Pf_p (rest of Pr_c) / (rest of Pr_p). The merged step
+    has the producer's reactants and the consumer's other reactants on the left,
+    the producer's other products and the consumer's products on the right, and
+    a forward rate whose vacancy exponent is sites_left(p) - sites_right(p) +
+    sites_left(c): NEGATIVE when the equilibrium releases a site before the slow
+    step, which is why the child needs `rate_law.site_exponent` and why the
+    grammar alone could not carry it.
+    """
+    pairs = {(p, c): x for p, c, x in lumpable_pairs(document)}
+    if (producer, consumer) not in pairs:
+        raise ValueError(
+            f"lump: steps {producer} and {consumer} do not share an intermediate that only "
+            f"an EQUILIBRATED {producer} produces and only an irreversible {consumer} consumes; "
+            f"lumpable pairs here: {sorted(pairs)}")
+    x_name = pairs[(producer, consumer)]
+    parent = mech_mod.from_document(document)
+    p, c = parent.steps[producer - 1], parent.steps[consumer - 1]
+    ads = list(parent.adsorbates)
+    x = ads.index(x_name)
+    other_products_p = {idx: n for idx, n in p["products"].items() if idx != x}
+    if other_products_p:
+        raise ValueError(
+            f"lump: the equilibrated step {producer} produces {[ads[i] for i in other_products_p]} "
+            f"beside {x_name}; solving its relation for {x_name} would put those coverages in a "
+            "denominator, which the rate-law grammar does not carry")
+
+    def counts(side, drop):
+        return {ads[idx]: n for idx, n in sorted(side.items()) if idx != drop}
+
+    left = counts(p["reactants"], x)
+    for name, n in counts(c["reactants"], x).items():
+        left[name] = left.get(name, 0) + n
+    right = counts(c["products"], x)
+    order = {name: k for k, name in enumerate(ads)}
+    left = dict(sorted(left.items(), key=lambda kv: order[kv[0]]))
+    right = dict(sorted(right.items(), key=lambda kv: order[kv[0]]))
+    sites_left = p["sites_left"] + c["sites_left"]
+    sites_right = p["sites_right"] + c["sites_right"]
+    exponent = p["rate_sites"] - p["sites_right"] + c["rate_sites"]
+    equation = _render_equation(p["gas_reactant"] or c["gas_reactant"], left, sites_left,
+                                p["gas_product"] or c["gas_product"], right, sites_right)
+
+    child = copy.deepcopy(document)
+    _strip_lineage(child)
+    raw_p = child["mechanism"]["steps"][producer - 1]
+    raw_c = child["mechanism"]["steps"][consumer - 1]
+    merged = {
+        "equation": equation,
+        "name": f"{raw_p.get('name', f'step {producer}')} + {raw_c.get('name', f'step {consumer}')}, "
+                f"{x_name} lumped through the equilibrium",
+        "reversible": False,
+    }
+    if exponent != sites_left:
+        merged["rate_law"] = {
+            "site_exponent": exponent,
+            "notes": (f"K{producer} k{consumer} theta-product over theta_*^{-exponent + sites_left}: "
+                      f"the equilibrium of step {producer} releases a site before the slow step"),
+        }
+    steps = child["mechanism"]["steps"]
+    steps[producer - 1] = merged
+    del steps[consumer - 1]
+    child["mechanism"]["adsorbates"] = [a for a in child["mechanism"]["adsorbates"]
+                                        if a["name"] != x_name]
+
+    def child_name(name):
+        step, kind = constant_step(name)
+        if step == consumer:
+            return None
+        if step == producer:
+            return f"k{producer}" if kind == "equilibrium" else None
+        if step > consumer:
+            step -= 1
+        return {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}"}[kind]
+
+    renamed, removed = {}, []
+    for name in parent.constant_names:
+        new = child_name(name)
+        if name == f"K{producer}" or new is None:
+            removed.append(name)
+        else:
+            renamed[name] = new
+    removed.append(f"k{consumer}") if f"k{consumer}" not in removed else None
+    declared = _declared(document)
+    Kp, kc = declared.get(f"K{producer}", {}), declared.get(f"k{consumer}", {})
+    entry = {"name": f"k{producer}",
+             "description": f"lumped constant: the limit of K{producer} k{consumer}"}
+    if Kp.get("bounds") and kc.get("bounds"):
+        entry["bounds"] = [float(Kp["bounds"][0]) + float(kc["bounds"][0]),
+                           float(Kp["bounds"][1]) + float(kc["bounds"][1])]
+    units = None
+    if Kp.get("units") and kc.get("units"):
+        units = _units_product(Kp["units"], kc["units"])
+    if units:
+        entry["units"] = units
+    params = []
+    for e in document.get("free_parameters", []):
+        step, kind = constant_step(e["name"]) if constant_step(e["name"]) else (None, None)
+        if step == producer and kind == "equilibrium":
+            params.append(entry)
+            continue
+        new = child_name(e["name"]) if step is not None else e["name"]
+        if new is None:
+            continue
+        e = copy.deepcopy(e); e["name"] = new
+        params.append(e)
+    child["free_parameters"] = params
+    child["spec_id"] = f"{document['spec_id']}-lump{producer}{consumer}"
+    child["name"] = (f"{document.get('name', document['spec_id'])}; steps {producer} and "
+                     f"{consumer} lumped through {x_name}")
+    child_mech = mech_mod.from_document(child)
+    assert child_mech.constant_names == tuple(p_["name"] for p_ in params), (
+        child_mech.constant_names, [p_["name"] for p_ in params])
+    derivation = (f"fixed-product limit of the equilibrated step {producer} ({p['name']}) and step "
+                  f"{consumer} ({c['name']}): K{producer} -> 0, k{consumer} -> inf at fixed "
+                  f"K{producer} k{consumer}; {x_name} removed, one step '{equation}' with rate ~ "
+                  f"theta_*^{exponent}; {parent.n_constants} -> {child_mech.n_constants} free constants")
+    return Rewrite(move="lump", steps=(producer, consumer), document=child, derivation=derivation,
+                   removed=tuple(removed), added=(f"k{producer}",), renamed=renamed,
+                   relations=symbolic_reduction(child)[0])
+
+
+def _units_product(a: str, b: str) -> str | None:
+    m_a = re.match(r"^log10\((.*)\)$", a.strip())
+    m_b = re.match(r"^log10\((.*)\)$", b.strip())
+    if not (m_a and m_b):
+        return None
+    names = sorted(set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", m_a.group(1) + " " + m_b.group(1))))
+    symbols = {n: sp.Symbol(n, positive=True) for n in names}
+    try:
+        fa = sp.sympify(re.sub(r"(?<=[A-Za-z_0-9)])\s+(?=[A-Za-z_(])", "*", m_a.group(1)), locals=symbols)
+        fb = sp.sympify(re.sub(r"(?<=[A-Za-z_0-9)])\s+(?=[A-Za-z_(])", "*", m_b.group(1)), locals=symbols)
+    except (sp.SympifyError, SyntaxError, TypeError):
+        return None
+    return f"log10({sp.simplify(fa * fb)})"
+
+
 def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
     """Dispatch by move name; what `propose.py` hands to the tool."""
     if move == "equilibrate":
@@ -392,6 +570,9 @@ def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
     if move == "merge":
         p, c = steps
         return merge_steps(document, p, c)
+    if move == "lump":
+        p, c = steps
+        return lump_steps(document, p, c)
     raise ValueError(f"unknown move {move!r}; moves are {MOVES}")
 
 
@@ -502,7 +683,7 @@ def symbolic_reduction(document: dict) -> tuple[tuple[str, ...], dict[str, str],
             continue
         i = step["step_number"]
         kf = sp.Symbol(f"k{i}", positive=True)
-        fwd = kf * theta_v ** step["sites_left"]
+        fwd = kf * theta_v ** step["rate_sites"]
         for idx, n in step["reactants"].items():
             fwd *= theta[mech.adsorbates[idx]] ** n
         if step["gas_reactant"]:

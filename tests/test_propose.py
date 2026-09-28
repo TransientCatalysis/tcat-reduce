@@ -91,3 +91,13 @@ def test_the_candidate_cap_is_the_methods_constant():
     assert len(found) == propose.MAX_CANDIDATES == 4
     found, _ = propose.candidates_from_report(_parent(), report, max_candidates=2)
     assert len(found) == 2
+
+
+def test_an_opposite_sign_loading_on_an_equilibrium_constant_and_its_consumers_rate_proposes_lump():
+    doc = network.equilibrate(_parent(), 4).document
+    doc = network.make_irreversible(doc, 5).document
+    found, extra = propose.proposals_for_loadings(doc, {"K4": -1.0, "k5": 0.99}, {})
+    assert _keys(found) == [("lump", (4, 5))] and extra == []
+    # Same sign is the ratio, not the product: no lump, and each step is read on its own.
+    found, extra = propose.proposals_for_loadings(doc, {"K4": 1.0, "k5": 0.99}, {})
+    assert ("lump", (4, 5)) not in _keys(found)

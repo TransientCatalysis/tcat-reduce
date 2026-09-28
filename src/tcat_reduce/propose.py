@@ -17,6 +17,9 @@ The reading is Maiwald et al. 2016's table for mass action:
     k_i loaded alone on an irreversible step that consumes a quasi-steady
     intermediate
         -> the step's speed is not seen: merge(producer, i)
+    K_i of an equilibrated step and k_j of the step that consumes its product,
+    loaded with OPPOSITE signs
+        -> the data sees only the product K_i k_j: lump(i, j)
     k_i loaded alone otherwise
         -> the limit is "remove the step", which is not a move; recorded as
            `unsupported_limit` so the report says what the data wanted
@@ -82,6 +85,21 @@ def proposals_for_loadings(document: dict, loadings: dict[str, float], source: d
         by_step.setdefault(step, {})[kind] = float(w)
 
     candidates, unsupported = [], []
+    # Cross-step first: an equilibrated step's K and its consumer's k loaded with
+    # OPPOSITE signs at comparable weight is the product K_i k_j, and `lump` is
+    # that limit. Consumed here so the two steps are not then read one by one.
+    lumpable = {(p, c) for p, c, _x in network.lumpable_pairs(document)}
+    for (p_, c_) in sorted(lumpable):
+        K = by_step.get(p_, {}).get("equilibrium")
+        kj = by_step.get(c_, {}).get("forward")
+        if K is None or kj is None or K * kj >= 0:
+            continue
+        ratio = abs(K / kj)
+        if COMOVING_RATIO[0] <= ratio <= COMOVING_RATIO[1]:
+            candidates.append(Candidate("lump", (p_, c_),
+                                        source | {"loadings": {f"K{p_}": K, f"k{c_}": kj}}))
+            by_step.pop(p_, None)
+            by_step.pop(c_, None)
     for i, load in sorted(by_step.items()):
         step = steps[i]
         f, r = load.get("forward"), load.get("reverse")

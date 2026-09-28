@@ -177,3 +177,55 @@ def test_apply_dispatches_by_move_name_and_refuses_an_unknown_one():
     assert network.apply(_parent(), "irreversible", (2,)).move == "irreversible"
     with pytest.raises(ValueError, match="unknown move"):
         network.apply(_parent(), "remove", (2,))
+
+
+# ---------------------------------------------------------------- lump (cross-step)
+
+def _rung3():
+    """The notebook's rung-3 mechanism: S4 equilibrated, S2 and S5 irreversible."""
+    doc = network.equilibrate(_parent(), 4).document
+    doc = network.make_irreversible(doc, 2).document
+    return network.make_irreversible(doc, 5).document
+
+
+def test_lumpable_pairs_names_an_equilibrated_producer_and_an_irreversible_consumer():
+    assert network.lumpable_pairs(_parent()) == []
+    assert network.lumpable_pairs(network.equilibrate(_parent(), 4).document) == []   # S5 reversible
+    assert network.lumpable_pairs(_rung3()) == [(4, 5, "CO2*")]
+
+
+def test_lumping_through_the_equilibrated_intermediate_writes_the_site_divisor():
+    rw = network.lump_steps(_rung3(), 4, 5)
+    step = rw.document["mechanism"]["steps"][3]
+    assert step["equation"] == "CO* + O* -> CO2 + 2 *" and step["reversible"] is False
+    assert step["rate_law"]["site_exponent"] == -1
+    assert [a["name"] for a in rw.document["mechanism"]["adsorbates"]] == ["CO*", "O2*", "O*"]
+    assert rw.removed == ("K4", "k5") and rw.added == ("k4",) and rw.n_removed == 1
+    assert [p["name"] for p in rw.document["free_parameters"]] == ["k1", "k_1", "k2", "k3", "k_3", "k4"]
+    assert "theta_*^-1" in rw.derivation
+
+
+def test_the_lumped_constants_warm_start_is_the_parents_log10_product():
+    rw = network.lump_steps(_rung3(), 4, 5)
+    warm = rw.warm_start({"k1": 3.43, "k_1": 0.57, "k2": -0.37, "k3": 0.16, "k_3": 12.99,
+                          "K4": -1.68, "k5": 7.49})
+    assert warm["k4"] == pytest.approx(-1.68 + 7.49)
+    assert warm["k_3"] == 12.99 and "K4" not in warm and "k5" not in warm
+
+
+def test_the_lumped_constants_box_is_the_sum_of_the_parents_boxes():
+    rw = network.lump_steps(_rung3(), 4, 5)
+    entry = next(p for p in rw.document["free_parameters"] if p["name"] == "k4")
+    # K4 in [-21, 21] (the projection of k4, k_4 in [-8, 13]) and k5 in [-8, 13].
+    assert entry["bounds"] == [-29.0, 34.0] and entry["units"] == "log10(1/s)"
+
+
+def test_lump_refuses_a_pair_that_is_not_lumpable():
+    with pytest.raises(ValueError, match="lumpable pairs here"):
+        network.lump_steps(network.equilibrate(_parent(), 4).document, 4, 5)
+
+
+def test_the_lumped_child_validates_against_the_data_standard():
+    from tcat_data import validate_model_spec
+
+    assert validate_model_spec(network.lump_steps(_rung3(), 4, 5).document).ok
