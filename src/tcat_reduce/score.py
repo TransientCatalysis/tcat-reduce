@@ -97,6 +97,27 @@ class ParentEvidence:
         names = list(names or self.mech.constant_names)
         return np.asarray([self.log10[i][n] for n in names] + [self.log10_scale[i]])
 
+    @property
+    def parameter_names(self) -> list[str]:
+        """The per-run parameter space a move's direction is written in."""
+        return list(self.mech.constant_names) + ["log10_scale"]
+
+    def jacobians(self) -> list[np.ndarray]:
+        """The AD Jacobian of each run's residual at the recorded optimum,
+        (n_meas, n_constants + 1). One forward pass per run; cached."""
+        if not hasattr(self, "_jacobians"):
+            import jax
+            import jax.numpy as jnp
+
+            out = []
+            for i, run in enumerate(self.runs):
+                _predict, residual, _newton = _data._make_residual(
+                    self.mech, run, censoring=self.settings.get("censoring", "ignore"),
+                    solver=self.settings.get("solver"))
+                out.append(np.asarray(jax.jacfwd(residual)(jnp.asarray(self.vector(i)))))
+            self._jacobians = out
+        return self._jacobians
+
 
 def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") -> tuple[list, dict]:
     """The fit's runs, from the artifacts and settings its provenance names.
@@ -214,6 +235,20 @@ class JointEvidence:
         return int(self.model.n_params)
 
     @property
+    def parameter_names(self) -> list[str]:
+        return list(self.model.names)
+
+    def jacobians(self) -> list[np.ndarray]:
+        """The AD Jacobian of the stacked joint residual at theta, as ONE block."""
+        if not hasattr(self, "_jacobians"):
+            import jax
+            import jax.numpy as jnp
+
+            fn = joint_residual_fn(self.model)
+            self._jacobians = [np.asarray(jax.jacfwd(fn)(jnp.asarray(self.theta)))]
+        return self._jacobians
+
+    @property
     def log10(self) -> list[dict[str, float]]:
         """The parent's RATE CONSTANTS at each run temperature, by name -- what
         `Rewrite.warm_start` and the report read; derived slots included."""
@@ -230,23 +265,40 @@ class JointEvidence:
         return [float(self.theta[-1])] * len(self.runs)
 
 
-def joint_residuals(model, theta) -> list[np.ndarray]:
-    """Per-run plain residuals of a joint model at `theta` -- the computation
-    `tcat_fit.joint.fit_joint` minimises, split by run."""
+def joint_residual_fn(model):
+    """The stacked joint residual as one JAX function of theta -- the
+    computation `tcat_fit.joint.fit_joint` minimises. Differentiable, so the
+    proposer's Jacobian is one forward pass over it."""
     import jax.numpy as jnp
     from tcat_kinetics import integrate as _int
     from tcat_fit.joint import at_observed
 
     _integrate, production = _int.compile_integrator(model.mech)
     clean = _int.clean_surface(model.mech)
-    theta = jnp.asarray(np.asarray(theta, dtype=float))
     _, _, _, _, iscale = model.slices()
-    scale = 10.0 ** theta[iscale]
-    out = []
-    for i, run in enumerate(model.runs):
-        k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
-        pred = at_observed(run, scale * production(k, jnp.asarray(run.y), run.dt, clean, "CO2"))
-        out.append(np.asarray(pred - jnp.asarray(run.observed)))
+    ys = [jnp.asarray(run.y) for run in model.runs]
+    obs = [jnp.asarray(run.observed) for run in model.runs]
+
+    def residual(theta):
+        theta = jnp.asarray(theta)
+        scale = 10.0 ** theta[iscale]
+        parts = []
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            parts.append(at_observed(run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    return residual
+
+
+def joint_residuals(model, theta) -> list[np.ndarray]:
+    """Per-run plain residuals of a joint model at `theta`, split by run."""
+    stacked = np.asarray(joint_residual_fn(model)(np.asarray(theta, dtype=float)))
+    out, pos = [], 0
+    for run in model.runs:
+        m = len(run.observed)
+        out.append(stacked[pos:pos + m])
+        pos += m
     return out
 
 

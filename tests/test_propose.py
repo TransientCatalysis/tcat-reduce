@@ -73,29 +73,6 @@ def test_one_direction_can_propose_several_moves_and_the_scale_is_ignored():
     assert _keys(found) == [("qss", (4, 5)), ("equilibrate", (1,))] and extra == []
 
 
-def test_candidates_from_report_reads_the_flattest_direction_first_and_deduplicates():
-    report = {"runs": [
-        {"label": "a", "geometry": {"flat_directions": [{"k_2": 1.0}, {"k3": 1.0, "k_3": 0.9}]}},
-        {"label": "b", "geometry": {"flat_directions": [{"k3": 0.8, "k_3": 1.0}]}},
-    ]}
-    ensemble = {"identifiability": {"not_identifiable": ["log10_k_5", "log10_k_2"]}}
-    found, extra = propose.candidates_from_report(_parent(), report, ensemble)
-    assert _keys(found) == [("equilibrate", (3,))]
-    assert found[0].proposed_from == {"kind": "flat_direction", "run": "a", "index": 1,
-                                      "loadings": {"forward": 1.0, "reverse": 0.9}}
-    # the lone reverses are recorded, once per source, never proposed
-    assert {u["step"] for u in extra} == {2, 5} and all("closure" in u["limit"] for u in extra)
-
-
-def test_the_candidate_cap_is_the_methods_constant():
-    report = {"runs": [{"label": "a", "geometry": {"flat_directions": [
-        {f"k{i}": 1.0, f"k_{i}": 1.0} for i in range(1, 6)]}}]}
-    found, _ = propose.candidates_from_report(_parent(), report)
-    assert len(found) == propose.MAX_CANDIDATES == 4
-    found, _ = propose.candidates_from_report(_parent(), report, max_candidates=2)
-    assert len(found) == 2
-
-
 def test_an_opposite_sign_loading_on_an_equilibrium_constant_and_its_consumers_rate_proposes_lump():
     doc = network.equilibrate(_parent(), 4).document
     doc = network.make_irreversible(doc, 5).document
@@ -113,3 +90,168 @@ def test_same_sign_loading_on_an_intermediates_consumers_proposes_qss():
     # Opposite signs are not the fast-intermediate limit: read step by step instead.
     found, _ = propose.proposals_for_loadings(doc, {"k5": 1.0, "k_4": -0.9}, {})
     assert ("qss", (4, 5)) not in _keys(found)
+
+
+# ------------------------------------ the direction-sensitivity reading
+
+
+class _Evidence:
+    """A stub with the two things the proposer reads: the parameter names and
+    the Jacobians at the optimum."""
+
+    def __init__(self, names, jacobians):
+        self.parameter_names = list(names)
+        self._j = list(jacobians)
+
+    def jacobians(self):
+        return self._j
+
+
+def _irreversible_45():
+    return network.make_irreversible(network.make_irreversible(_parent(), 4).document, 5).document
+
+
+def _jacobian_with_null(names, null_directions, seed=0):
+    """A Jacobian whose null space is exactly the given directions (by name)."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    n = len(names)
+    basis = []
+    for d in null_directions:
+        v = np.zeros(n)
+        for name, w in d.items():
+            v[names.index(name)] = w
+        basis.append(v / np.linalg.norm(v))
+    q, _ = np.linalg.qr(np.column_stack(basis)) if basis else (np.zeros((n, 0)), None)
+    proj = np.eye(n) - q @ q.T
+    return rng.normal(size=(60, n)) @ proj
+
+
+def test_every_grammar_move_is_enumerated_with_its_direction_in_the_right_vocabulary():
+    from tcat_reduce.propose import enumerate_moves
+
+    keys = {m.key: m.direction for m in enumerate_moves(_parent())}
+    assert keys[("equilibrate", (2,))] == {"k2": 1.0, "k_2": 1.0}
+    assert keys[("qss", (4, 5))] == {"k5": 1.0, "k_4": 1.0}
+    keys = {m.key: m.direction for m in enumerate_moves(_irreversible_45())}
+    assert keys[("merge", (4, 5))] == {"k5": 1.0}
+    assert ("equilibrate", (4,)) not in keys and ("equilibrate", (5,)) not in keys
+
+
+def test_a_null_direction_on_a_consumers_forward_constant_proposes_the_fast_limit_not_removal():
+    """The 2026-09-29 misreading: a lone forward loading is a direction whose
+    sign is arbitrary; the physical limit is k -> inf (the step instantaneous,
+    its intermediate quasi-steady), never k -> 0."""
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _irreversible_45()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
+    ev = _Evidence(names, [_jacobian_with_null(names, [{"k5": 1.0}])])
+    candidates, ranking, _un = candidates_from_evidence(doc, ev)
+    assert candidates and candidates[0].key == ("merge", (4, 5))
+    assert candidates[0].proposed_from["kind"] == "direction_sensitivity"
+    assert candidates[0].proposed_from["sensitivity"] < 1e-8
+    assert ranking[0]["move"] == "merge" and ranking[0]["proposed"]
+    assert all(not r["proposed"] for r in ranking[1:])       # nothing else is flat
+    assert {(r["move"], tuple(r["steps"])) for r in ranking} >= {("equilibrate", (1,)), ("equilibrate", (2,)), ("equilibrate", (3,)), ("merge", (4, 5))}
+
+
+def test_a_co_moving_forward_reverse_null_direction_proposes_that_steps_equilibration_first():
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _parent()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "k5", "k_5", "log10_scale"]
+    ev = _Evidence(names, [_jacobian_with_null(names, [{"k2": 1.0, "k_2": 1.0}])])
+    candidates, ranking, _un = candidates_from_evidence(doc, ev)
+    assert candidates[0].key == ("equilibrate", (2,))
+    assert ranking[1]["sensitivity"] > 0.05 and not ranking[1]["proposed"]
+
+
+def test_the_reading_is_rotation_invariant_over_a_multidimensional_null_space():
+    """Two null directions, and their SVD basis is any rotation of them: the
+    proposer's answer must not depend on which rotation."""
+    import numpy as np
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _irreversible_45()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
+    # null space spanned by e_k5 and (e_k2 + e_k_2), presented in a rotated basis
+    a = np.zeros(9); a[names.index("k5")] = 1.0
+    b = np.zeros(9); b[names.index("k2")] = 1.0; b[names.index("k_2")] = 1.0; b /= np.linalg.norm(b)
+    rot = [{n: float(w) for n, w in zip(names, 0.6 * a + 0.8 * b) if w},
+           {n: float(w) for n, w in zip(names, 0.8 * a - 0.6 * b) if w}]
+    ev = _Evidence(names, [_jacobian_with_null(names, rot)])
+    candidates, _ranking, _un = candidates_from_evidence(doc, ev)
+    assert {c.key for c in candidates} == {("merge", (4, 5)), ("equilibrate", (2,))}
+
+
+def test_a_direction_touching_an_undifferentiable_column_is_unscorable_not_proposed():
+    import numpy as np
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _irreversible_45()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
+    j = _jacobian_with_null(names, [{"k5": 1.0}])
+    j[:, names.index("k5")] = np.nan
+    candidates, ranking, _un = candidates_from_evidence(doc, ev := _Evidence(names, [j]))
+    row = next(r for r in ranking if (r["move"], tuple(r["steps"])) == ("merge", (4, 5)))
+    assert np.isnan(row["sensitivity"]) and not row["proposed"]
+    assert row["rank"] == len(ranking) - 1                    # unscorable sorts last
+    assert all(c.key != ("merge", (4, 5)) for c in candidates)
+
+
+def test_when_nothing_is_flat_the_least_sensitive_move_is_still_proposed_and_the_ranking_says_so():
+    import numpy as np
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _irreversible_45()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
+    ev = _Evidence(names, [np.random.default_rng(3).normal(size=(60, 9))])
+    candidates, ranking, _un = candidates_from_evidence(doc, ev)
+    assert len(candidates) == 1 and candidates[0].key == (ranking[0]["move"], tuple(ranking[0]["steps"]))
+    assert not any(r["proposed"] for r in ranking)
+
+
+def test_the_candidate_cap_is_the_methods_constant():
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _parent()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "k5", "k_5", "log10_scale"]
+    null = [{f"k{i}": 1.0, f"k_{i}": 1.0} for i in range(1, 6)]
+    ev = _Evidence(names, [_jacobian_with_null(names, null)])
+    found, ranking, _ = candidates_from_evidence(doc, ev)
+    assert len(found) == propose.MAX_CANDIDATES == 4 and sum(r["proposed"] for r in ranking) >= 5
+    found, _, _ = candidates_from_evidence(doc, ev, max_candidates=2)
+    assert len(found) == 2
+
+
+def test_a_flat_direction_no_move_covers_is_reported_as_unexplained():
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = _irreversible_45()
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
+    ev = _Evidence(names, [_jacobian_with_null(names, [{"k5": 1.0}])])
+    report = {"runs": [{"label": "r", "geometry": {"flat_directions": [
+        {"k1": 1.0, "k3": 1.0, "k_3": -1.0},      # an S1-speed-against-S3-equilibrium trade: no move
+        {"k1": -0.68, "k_1": -0.53, "k2": 0.76, "k_2": 1.0},      # the S1/S2 speed trade: cos 0.82 to equilibrate(2)
+        {"k5": 1.0}]}}]}
+    _c, _r, unexplained = candidates_from_evidence(doc, ev, report)
+    assert [u["index"] for u in unexplained] == [0]
+    assert unexplained[0]["closest_move"] == "equilibrate(1,)" and unexplained[0]["cosine"] < 0.5
+    assert unexplained[0]["reading"] and "step 1" in unexplained[0]["limit"]
+
+
+def test_the_joint_vocabulary_moves_a_steps_speed_through_its_prefactor():
+    import json
+    from pathlib import Path
+    from tcat_reduce.propose import enumerate_moves
+
+    thermo = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples" / "model-spec-co-ox-thermo.json"
+    if not thermo.exists():
+        pytest.skip("thermo example not generated")
+    doc = json.loads(thermo.read_text("utf-8"))
+    keys = {m.key: m.direction for m in enumerate_moves(doc)}
+    eq = keys[("equilibrate", (2,))]
+    assert len(eq) == 1 and next(iter(eq)).endswith("_k2")
+    assert ("lump", (4, 5)) not in keys

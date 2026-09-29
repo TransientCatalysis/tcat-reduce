@@ -183,7 +183,7 @@ def _reduce(ctx: RunContext) -> None:
             "candidates through the gradientless fitter, whose DAE path is where "
             "quasi-equilibrated steps are integrated today. The bed is a named follow-up.")
     joint = spec_thermodynamics(parent) is not None
-    record, report, ensemble = _load_evidence(ctx, parent_document)
+    record, report, _ensemble = _load_evidence(ctx, parent_document)
     if joint != ("runs" not in report):
         raise ToolError(
             f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
@@ -207,13 +207,21 @@ def _reduce(ctx: RunContext) -> None:
     document = parent_document
     stop_reason = "one step (no target_parameters)"
     while True:
-        candidates, unsupported = propose.candidates_from_report(document, report, ensemble)
+        # Every move of the grammar, scored by the residual sensitivity of its own
+        # limit direction at the parent's optimum (rotation-invariant over the
+        # null space; the loadings reading is kept for the report only).
+        candidates, ranking, unsupported = propose.candidates_from_evidence(
+            document, evidence, report)
+        ctx.log("move sensitivities (||J d||/||d||/sigma_1; proposed below "
+                f"{propose.SENSITIVITY_CUT}): "
+                + ", ".join(f"{r['move']}{tuple(r['steps'])}={r['sensitivity']:.3g}"
+                            + ("*" if r["proposed"] else "") for r in ranking))
         if not candidates:
             if not rungs:
                 raise ToolError(
-                    "the evidence proposes no candidate this method can act on; the "
-                    f"unsupported limits were: {json.dumps(unsupported)[:600]}")
-            stop_reason = "no candidate proposed from the last accepted rung"
+                    "no move of this method applies to the specification, or none has a "
+                    f"scorable direction; ranking: {json.dumps(ranking)[:600]}")
+            stop_reason = "no move applies to the last accepted rung's child"
             break
         ctx.log(f"{len(candidates)} candidate(s): "
                 + ", ".join(f"{c.move}{c.steps}" for c in candidates))
@@ -271,11 +279,13 @@ def _reduce(ctx: RunContext) -> None:
                         f"{best.verdict}: {best.message[:200]}")
         for candidate, scored in zip(kept, scored_all):
             scan = None
-            if candidate.proposed_from.get("kind") == "flat_direction" and not joint:
-                scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
+            if not joint:
+                # the 1-D RSS scan along the MOVE's direction, for the reader
+                scan = score.direction_scan(evidence, candidate.proposed_from["direction"])
             rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
                                      direction_scan_result=scan))
         rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
+                      "ranked_moves": ranking,
                       "unsupported_limits": unsupported,
                       "chosen": {"move": best.rewrite.move, "steps": list(best.rewrite.steps),
                                  "verdict": best.verdict, "ratio": best.ratio,
@@ -299,7 +309,6 @@ def _reduce(ctx: RunContext) -> None:
         else:
             evidence = score.evidence_from_results(child, runs, best.results, settings)
             report = {"runs": [r.as_dict() for r in best.results]}
-        ensemble = None
     final = rungs[-1]
     child_document = dict(final["child_document"])
     child_document["derived_from"] = f"art://{ctx.inputs[0]}"

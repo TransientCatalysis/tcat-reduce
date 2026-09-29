@@ -1,14 +1,23 @@
 """Which limits a fit's uncertainty evidence suggests.
 
-The fit artifact already records, per run, the local manifold at the optimum
+The fit artifact records, per run, the local manifold at the optimum
 (`geometry.flat_directions`: what each flat singular direction is MADE OF, as
-loadings on the constants) and, in the ensemble, the marginal verdicts
-(`identifiability.not_identifiable`). A flat direction is the linearised
-statement that the data cannot tell one combination of constants from another;
-a limit of the model in that direction is the reduction the data is asking for
-(Transtrum & Qiu 2014). This module reads those loadings into MOVES.
+loadings on the constants). A flat direction is the linearised statement that
+the data cannot tell one combination of constants from another; a limit of the
+model in that direction is the reduction the data is asking for (Transtrum &
+Qiu 2014).
 
-The reading is Maiwald et al. 2016's table for mass action:
+THE PROPOSER is `candidates_from_evidence`: every move of the grammar is
+enumerated with its own limit direction, and each is scored by the residual's
+relative sensitivity along that direction at the optimum
+(`direction_sensitivity`, `rank_moves`). That reading is rotation-invariant
+over the null space and blind to the sign of a singular vector, which is what
+the loadings reading below is not (see the comment above `SENSITIVITY_CUT`).
+
+The loadings reading (`proposals_for_loadings`) is Maiwald et al. 2016's table
+for mass action, kept for the REPORT: it says what a flat direction the
+sensitivity reading finds no move for would have meant, so the reader is told
+what the data wanted that this method does not take.
 
     k_i and k_-i loaded together, same sign, comparable weight
         -> the data sees only their RATIO: equilibrate(i)
@@ -22,16 +31,9 @@ The reading is Maiwald et al. 2016's table for mass action:
     loaded with OPPOSITE signs
         -> the data sees only the product K_i k_j: lump(i, j)
     k_i loaded alone otherwise
-        -> the limit is "remove the step", which is not a move; recorded as
-           `unsupported_limit` so the report says what the data wanted
+        -> recorded as `unsupported_limit` so the report says what the data wanted
     k_i and k_-i loaded with opposite signs
         -> the ratio is what moves, at fixed product; no limit of ours; recorded
-
-The sign of a flat direction is arbitrary (v and -v are one direction), and it
-does not matter here: for each move the OPPOSITE limit is "remove the step",
-so the move is determined by which constants load, not by which way. Whether
-the data actually prefers the limit we can take is what the refit measures, and
-the 1-D scan `score.direction_scan` records for the reader.
 
 Nothing here integrates anything or touches a store.
 """
@@ -40,6 +42,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+
+import numpy as np
 
 from . import network
 
@@ -217,39 +221,205 @@ def proposals_for_loadings(document: dict, loadings: dict[str, float], source: d
     return candidates, unsupported
 
 
-def candidates_from_report(document: dict, report: dict, ensemble: dict | None = None, *,
-                           max_candidates: int = MAX_CANDIDATES
-                           ) -> tuple[list[Candidate], list[dict]]:
-    """Every distinct (move, steps) the evidence suggests, flattest first.
+# ------------------------------------------- the direction-sensitivity reading
+#
+# Reading moves off the LOADINGS of individual flat singular vectors (above) is
+# fragile in exactly the case that matters: a null space of dimension five is
+# spanned by five vectors whose individual orientations are arbitrary, so which
+# constants "load together" on any one of them is a rotation, not a fact --
+# and the sign of a lone loading is meaningless, which is how the 2026-09-29
+# per-temperature ladder read "k5 -> 0 removes a route" off a direction whose
+# only physical limit is k5 -> inf, refused it, and proposed two limits the
+# data resisted (equilibrate(2) at cost 1.30, equilibrate(1) at 1.32). The
+# rotation-invariant reading is to score each MOVE by the residual sensitivity
+# of its OWN direction: a limit the data cannot see is one along which the
+# Jacobian is (nearly) null, whatever basis the SVD happened to return.
 
-    Order: each run's flat directions from the flattest (the LAST entry --
-    `solution_geometry` lists them in descending singular value), then the
-    ensemble's marginal `not_identifiable` names as single loadings. One
-    candidate per (move, steps); capped at ``max_candidates``.
+#: A move is proposed when its direction's relative sensitivity is below this;
+#: the same cut `derivcheck.solution_geometry` calls a flat direction.
+SENSITIVITY_CUT = 0.05
+
+
+@dataclass(frozen=True)
+class Move:
+    move: str
+    steps: tuple[int, ...]
+    #: The limit's direction in the parent's parameter space, by NAME: the
+    #: constants sent to their limit, with their sign (+ up, - down).
+    direction: dict
+    note: str = ""
+
+    @property
+    def key(self) -> tuple:
+        return (self.move, self.steps)
+
+
+def _speed_name(document: dict, forward: str) -> str | None:
+    """The joint parameter that moves a step's SPEED at fixed K: its prefactor
+    (Arrhenius) or activation entropy (TST); None when neither is free."""
+    declared = {p["name"] for p in document.get("free_parameters", [])}
+    for prefix in ("log10A", "dSact"):
+        if f"{prefix}_{forward}" in declared:
+            return f"{prefix}_{forward}"
+    return None
+
+
+def enumerate_moves(document: dict) -> list[Move]:
+    """Every move the grammar can name on this document, with its direction.
+
+    Per-temperature vocabulary: the constants. Joint vocabulary: the physical
+    parameters -- a step's speed at fixed K is its prefactor (or activation
+    entropy), and a reverse constant is derived, so "k_-p -> inf at fixed K_p"
+    is "k_p -> inf", the same prefactor.
     """
-    seen: set[tuple] = set()
-    candidates: list[Candidate] = []
-    unsupported: list[dict] = []
+    joint = network.is_joint(document)
+    steps = _step_table(document)
+    moves: list[Move] = []
+    consumed: set[tuple] = set()
 
-    def take(found, extra):
-        for c in found:
-            if c.key not in seen:
-                seen.add(c.key)
-                candidates.append(c)
-        unsupported.extend(extra)
+    def speed(i: int, reverse: bool = False) -> dict:
+        if joint:
+            name = _speed_name(document, f"k{i}")
+            return {name: 1.0} if name else {}
+        return {f"k_{i}" if reverse else f"k{i}": 1.0}
 
+    for i, step in steps.items():
+        constraint = step.get("constraint") or {}
+        if constraint.get("kind") == "equilibrated" or constraint.get("equilibrated"):
+            continue
+        if constraint.get("kind") == "thermodynamic_closure":
+            # the reverse is derived: the forward alone is the step's speed
+            moves.append(Move("equilibrate", (i,), speed(i),
+                              note="K fixed by closure; the forward alone goes to its limit"))
+            continue
+        if step.get("reversible"):
+            d = speed(i) if joint else {f"k{i}": 1.0, f"k_{i}": 1.0}
+            moves.append(Move("equilibrate", (i,), d))
+    for p, c, x in network.mergeable_pairs(document):
+        moves.append(Move("merge", (p, c), speed(c), note=f"{x} quasi-steady, its consumer instantaneous"))
+        consumed.add(("merge", (p, c)))
+    from . import qss as _qss
+
+    for x, p, c in _qss.qss_candidates(document):
+        if joint:
+            d = {}
+            for name in (_speed_name(document, f"k{p}"), _speed_name(document, f"k{c}")):
+                if name:
+                    d[name] = 1.0
+        else:
+            d = {f"k{c}": 1.0}
+            if steps[p].get("reversible") and not (steps[p].get("constraint") or {}):
+                d[f"k_{p}"] = 1.0
+        if d and not (("merge", (p, c)) in consumed and d == speed(c)):
+            moves.append(Move("qss", (p, c), d, note=f"{x} quasi-steady (Briggs-Haldane)"))
+    if not joint:
+        for p, c, x in network.lumpable_pairs(document):
+            moves.append(Move("lump", (p, c), {f"K{p}": -1.0, f"k{c}": 1.0},
+                              note=f"K{p} -> 0, k{c} -> inf at fixed product; {x} removed"))
+    return moves
+
+
+def direction_sensitivity(jacobians, names: list[str], direction: dict) -> float:
+    """``||J d|| / ||d|| / sigma_1`` over the stacked Jacobians: the residual's
+    relative sensitivity along the move's direction. Zero is a limit the data
+    cannot see at all; NaN when the direction touches a column the fit could
+    not differentiate."""
+    d = np.zeros(len(names))
+    for name, w in direction.items():
+        if name not in names:
+            return float("nan")
+        d[names.index(name)] = float(w)
+    if not np.any(d):
+        return float("nan")
+    stacked = np.vstack([np.asarray(j, dtype=float) for j in jacobians])
+    cols = np.nonzero(d)[0]
+    if not np.isfinite(stacked[:, cols]).all():
+        return float("nan")
+    finite = np.where(np.isfinite(stacked), stacked, 0.0)
+    sigma_1 = float(np.linalg.svd(finite, compute_uv=False)[0])
+    if sigma_1 <= 0:
+        return float("nan")
+    return float(np.linalg.norm(finite @ d) / np.linalg.norm(d) / sigma_1)
+
+
+def rank_moves(document: dict, jacobians, names: list[str]) -> list[dict]:
+    """Every grammar move with its sensitivity, least sensitive first."""
+    rows = []
+    for m in enumerate_moves(document):
+        s = direction_sensitivity(jacobians, names, m.direction)
+        rows.append({"move": m.move, "steps": list(m.steps), "direction": dict(m.direction),
+                     "sensitivity": s, "note": m.note})
+    rows.sort(key=lambda r: (np.isnan(r["sensitivity"]), r["sensitivity"]))
+    for k, r in enumerate(rows):
+        r["rank"] = k
+        r["proposed"] = bool(np.isfinite(r["sensitivity"]) and r["sensitivity"] < SENSITIVITY_CUT)
+    return rows
+
+
+def unexplained_flat_directions(document: dict, report: dict, moves: list[Move],
+                                names: list[str], *, cut: float = 0.5) -> list[dict]:
+    """The parent's flat directions no grammar move projects onto (|cos| < cut):
+    what the data does not see that this method has no limit for -- the
+    2026-09-29 example is the S1-speed-against-S2-speed trade."""
+    out = []
+    dirs = []
+    for m in moves:
+        d = np.zeros(len(names))
+        for name, w in m.direction.items():
+            if name in names:
+                d[names.index(name)] = w
+        if np.any(d):
+            dirs.append((m, d / np.linalg.norm(d)))
+    sources = []
     for run in report.get("runs", []):
-        directions = list(run.get("geometry", {}).get("flat_directions", []))
-        for k, loadings in reversed(list(enumerate(directions))):
-            source = {"kind": "flat_direction", "run": run.get("label"), "index": k}
-            take(*proposals_for_loadings(document, loadings, source))
+        for k, loadings in enumerate(run.get("geometry", {}).get("flat_directions", [])):
+            sources.append((run.get("label"), k, loadings))
     if "runs" not in report:
-        # a JOINT fit: one geometry over the whole campaign, in physical names
-        directions = list((report.get("geometry") or {}).get("flat_directions", []))
-        for k, loadings in reversed(list(enumerate(directions))):
-            source = {"kind": "flat_direction", "run": "joint", "index": k}
-            take(*proposals_for_loadings(document, loadings, source))
-    for name in (ensemble or {}).get("identifiability", {}).get("not_identifiable", []):
-        source = {"kind": "not_identifiable", "name": name}
-        take(*proposals_for_loadings(document, {_bare(name): 1.0}, source))
-    return candidates[:max_candidates], unsupported
+        for k, loadings in enumerate((report.get("geometry") or {}).get("flat_directions", [])):
+            sources.append(("joint", k, loadings))
+    for label, k, loadings in sources:
+        v = np.zeros(len(names))
+        for name, w in loadings.items():
+            if _bare(name) in names:
+                v[names.index(_bare(name))] = float(w)
+        if not np.any(v):
+            continue
+        v = v / np.linalg.norm(v)
+        best = max(((abs(float(v @ d)), m) for m, d in dirs), key=lambda t: t[0], default=(0.0, None))
+        if best[0] < cut:
+            # what the loadings reading would have said about it, for the reader
+            found, extra = proposals_for_loadings(document, loadings, {"run": label, "index": k})
+            reading = [f"{c.move}{c.steps}" for c in found] + [u["limit"] for u in extra]
+            out.append({"run": label, "index": k, "loadings": loadings,
+                        "closest_move": None if best[1] is None else f"{best[1].move}{best[1].steps}",
+                        "cosine": best[0],
+                        "reading": reading,
+                        "limit": "a flat direction no move of this method takes"
+                                 + (": " + "; ".join(reading) if reading else "")})
+    return out
+
+
+def candidates_from_evidence(document: dict, evidence, report: dict | None = None, *,
+                             max_candidates: int = MAX_CANDIDATES
+                             ) -> tuple[list[Candidate], list[dict], list[dict]]:
+    """Candidates by direction sensitivity: ``(candidates, ranking, unexplained)``.
+
+    The ranking carries EVERY grammar move with its sensitivity, proposed or
+    not, so the report says what each limit would cost to first order; the
+    candidates are the ``max_candidates`` least sensitive ones below
+    `SENSITIVITY_CUT`. If none is below the cut the least sensitive one is
+    still proposed: the refit is the verdict, and a ladder that proposes
+    nothing says less than one that measures the cheapest limit's cost.
+    """
+    names = list(evidence.parameter_names)
+    ranking = rank_moves(document, evidence.jacobians(), names)
+    chosen = [r for r in ranking if r["proposed"]][:max_candidates]
+    if not chosen and ranking and np.isfinite(ranking[0]["sensitivity"]):
+        chosen = ranking[:1]
+    candidates = [Candidate(r["move"], tuple(r["steps"]),
+                            {"kind": "direction_sensitivity", "sensitivity": r["sensitivity"],
+                             "rank": r["rank"], "direction": r["direction"]})
+                  for r in chosen]
+    unexplained = unexplained_flat_directions(document, report, enumerate_moves(document), names) \
+        if report is not None else []
+    return candidates, ranking, unexplained
