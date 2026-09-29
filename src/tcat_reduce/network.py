@@ -51,7 +51,7 @@ import sympy as sp
 
 from tcat_kinetics import mechanism as mech_mod
 
-MOVES = ("equilibrate", "merge", "lump", "qss")
+MOVES = ("equilibrate", "merge", "lump", "qss", "vanish")
 
 _NAME = re.compile(r"^(k|k_|K|Q)(\d+)([a-z]?)$")
 
@@ -93,6 +93,11 @@ class Rewrite:
     relations: tuple[str, ...] = ()
     eliminated: dict[str, str] = field(default_factory=dict)
     rate_law: dict[str, str] = field(default_factory=dict)
+    #: Child constants that are a LOG-LINEAR combination of the parent's under
+    #: the same name: ``{child: {parent: coefficient}}``. `vanish` writes it (a
+    #: scaled constant is k / k_ref^p, same name, different quantity); every
+    #: other move leaves it empty.
+    linear: dict[str, dict[str, float]] = field(default_factory=dict)
 
     @property
     def n_removed(self) -> int:
@@ -107,6 +112,8 @@ class Rewrite:
         what the limit COSTS rather than where a cold multistart happened to land.
         """
         out = {child: float(parent_log10[parent]) for parent, child in self.renamed.items()}
+        for child, combination in self.linear.items():
+            out[child] = float(sum(c * float(parent_log10[n]) for n, c in combination.items()))
         for name in self.added:
             step, kind = constant_step(name)
             if kind == "equilibrium":
@@ -703,8 +710,23 @@ def _units_product(a: str, b: str) -> str | None:
     return f"log10({sp.simplify(fa * fb)})"
 
 
-def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
-    """Dispatch by move name; what `propose.py` hands to the tool."""
+def apply(document: dict, move: str, steps: tuple) -> Rewrite:
+    """Dispatch by move name; what `propose.py` hands to the tool.
+
+    `vanish` takes a SPECIES, ``steps = (name,)``; every other move takes step
+    numbers. On a document that already declares a quasi-steady species only
+    `vanish` applies: the step moves renumber steps, and the quasi-steady
+    references are step numbers (a named follow-up, not needed for CO
+    oxidation, where the vanishing species are the last limits the data asks
+    for)."""
+    if move == "vanish":
+        (species,) = steps
+        return vanish(document, species)
+    if document.get("mechanism", {}).get("quasi_steady"):
+        raise ValueError(
+            f"{move}: {document.get('spec_id')} declares quasi-steady species "
+            f"{[q['species'] for q in document['mechanism']['quasi_steady']]}; the step moves "
+            "renumber steps its references name. Take step limits before species limits.")
     if move == "equilibrate":
         (i,) = steps
         return equilibrate(document, i)
@@ -721,6 +743,216 @@ def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
         species = next(x for x, pp, cc in _qss.qss_candidates(document) if (pp, cc) == (p, c))
         return _qss.qss_lump(document, species)
     raise ValueError(f"unknown move {move!r}; moves are {MOVES}")
+
+
+# ------------------------------------------------------------ species limits
+
+def _term_constant(mech, step: dict, direction: str) -> str | None:
+    """The parent's constant NAME on one rate term, or None for a unit term."""
+    slot = step["forward_index"] if direction == "forward" else step["reverse_index"]
+    return None if slot is None else mech.constant_names[slot]
+
+
+def _terms(mech):
+    """Every rate term of a mass-action mechanism: (step, direction)."""
+    for step in mech.steps:
+        yield step, "forward"
+        if step["reversible"]:
+            yield step, "reverse"
+
+
+def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
+    """(species, reference term) pairs the `vanish` move can act on.
+
+    A species qualifies when it is not already quasi-steady, every step is
+    plain mass action with no constraint (the limit is defined there), some
+    term carries it to the first power without carrying another quasi-steady
+    species (that term is the reference: the first such in step order,
+    forward before reverse), and -- for an adsorbate -- some term produces it
+    (a species nothing produces is zero already; there is no limit to take).
+    The vacancy `*` is a candidate like any adsorbate: its limit is the
+    saturated surface.
+    """
+    if is_joint(document):
+        return []
+    mech = mech_mod.from_document(document)
+    if any(s["constraint"] is not None or s["denominator"] is not None
+           or s["rate_sites"] != s["sites_left"] for s in mech.steps):
+        return []
+    already = set(mech.quasi_steady_species)
+    others = [q["index"] for q in mech.quasi_steady]
+    out = []
+    for name in ("*",) + tuple(mech.adsorbates):
+        if name in already:
+            continue
+        index = None if name == "*" else mech.adsorbates.index(name)
+        reference = None
+        for step, direction in _terms(mech):
+            if _term_constant(mech, step, direction) is None:
+                continue
+            if mech_mod.species_power(step, direction, index) != 1:
+                continue
+            if any(mech_mod.species_power(step, direction, o) for o in others):
+                continue
+            reference = (step["step_number"], direction)
+            break
+        if reference is None:
+            continue
+        if index is not None:
+            produced = any(
+                (step["products"].get(index, 0) if d == "forward" else step["reactants"].get(index, 0))
+                for step, d in _terms(mech))
+            if not produced:
+                continue
+        # a term carrying BOTH this species and an existing one must not be an
+        # existing reference (its unit constant could not absorb two scales)
+        if any(mech_mod.species_power(step, d, index) and _term_constant(mech, step, d) is None
+               for step, d in _terms(mech)):
+            continue
+        out.append((name, reference))
+    return out
+
+
+def vanish_direction(document: dict, species: str) -> dict[str, float]:
+    """The limit's direction in log10 constants: +p on every term carrying the
+    species to the power p, the reference included. What the data must be
+    blind to for the limit to be free."""
+    mech = mech_mod.from_document(document)
+    index = None if species == "*" else mech.adsorbates.index(species)
+    out = {}
+    for step, direction in _terms(mech):
+        p = mech_mod.species_power(step, direction, index)
+        name = _term_constant(mech, step, direction)
+        if p and name is not None:
+            out[name] = float(p)
+    return out
+
+
+def vanish(document: dict, species: str) -> Rewrite:
+    """theta_X -> 0 with every term carrying it fast: X becomes quasi-steady.
+
+    Every rate term carrying theta_X^p has its constant scaled by lambda^p and
+    theta_X ~ 1/lambda; the scaled coverage w_X = lambda theta_X is finite and
+    becomes an algebraic unknown of the integrator (`mechanism.quasi_steady`).
+    The overall scale of those constants is what the data cannot see -- the
+    flat direction `vanish_direction` names -- so ONE term, the reference,
+    loses its constant (the parameter the move removes) and every other scaled
+    term keeps its NAME with the value k / k_ref^p. For the vacancy that is the
+    saturated-surface limit (k1 + k2 + k3 on the 186 C CO-oxidation fit,
+    2026-09-29); for an adsorbate it is the quasi-steady state of an
+    intermediate with any number of producers and consumers, including a
+    quadratic one (O* from `O2* + * <=> 2 O*` and `CO* + O* -> CO2 + 2 *`),
+    which `merge` and `qss` (one producer, one consumer) cannot write.
+    """
+    candidates = dict(vanishable_species(document))
+    if species not in candidates:
+        raise ValueError(
+            f"vanish: {species!r} cannot be taken to zero on {document.get('spec_id')}; "
+            f"candidates here: {sorted(candidates)}")
+    reference = candidates[species]
+    parent = mech_mod.from_document(document)
+    index = None if species == "*" else parent.adsorbates.index(species)
+    ref_step = parent.steps[reference[0] - 1]
+    ref_name = _term_constant(parent, ref_step, reference[1])
+
+    child = copy.deepcopy(document)
+    _strip_lineage(child)
+    child["mechanism"].setdefault("quasi_steady", []).append(
+        {"species": species, "reference": {"step": reference[0], "direction": reference[1]},
+         "notes": f"{ref_name} is the unit: w_{species} = {ref_name} theta_{species} of the parent"})
+    scaled = {}
+    for step, direction in _terms(parent):
+        p = mech_mod.species_power(step, direction, index)
+        name = _term_constant(parent, step, direction)
+        if p and name is not None and name != ref_name:
+            scaled[name] = p
+    declared = _declared(document)
+    ref_bounds = (declared.get(ref_name) or {}).get("bounds")
+    params = []
+    for entry in document.get("free_parameters", []):
+        if entry["name"] == ref_name:
+            continue
+        entry = copy.deepcopy(entry)
+        p = scaled.get(entry["name"])
+        if p:
+            # The image of the parent's box under k / k_ref^p: the child's box
+            # contains every point the parent could embed.
+            if ref_bounds and entry.get("bounds"):
+                lo, hi = entry["bounds"]
+                entry["bounds"] = [float(lo - p * ref_bounds[1]), float(hi - p * ref_bounds[0])]
+            entry["description"] = (f"{entry['name']} / {ref_name}^{p} of the parent "
+                                    f"({species} quasi-steady; scaled units)")
+        params.append(entry)
+    child["free_parameters"] = params
+    tag = "vacancy" if species == "*" else _safe(species).lower().strip("_")
+    child["spec_id"] = f"{document['spec_id']}-vanish-{tag}"
+    child["name"] = (f"{document.get('name', document['spec_id'])}; "
+                     + ("saturated surface (theta_* -> 0)" if species == "*"
+                        else f"{species} quasi-steady (theta -> 0)"))
+    child_mech = mech_mod.from_document(child)
+    renamed = {n: n for n in parent.constant_names if n != ref_name and n not in scaled}
+    linear = {n: {n: 1.0, ref_name: -float(p)} for n, p in scaled.items()}
+    lineage = {n: {"kind": "product", "of": [n], "over": [ref_name] * p} for n, p in scaled.items()}
+    record_lineage(child, renamed, lineage)
+    assert set(child_mech.constant_names) == set(renamed) | set(scaled), (
+        "vanish bookkeeping disagrees with the parser's packing")
+    derivation = (
+        f"quasi-steady limit of {'the vacancy (saturated surface)' if species == '*' else species}: "
+        f"every term carrying theta_{species}^p scaled by lambda^p, theta_{species} ~ 1/lambda; "
+        f"{ref_name} is the unit of w_{species}, "
+        + (", ".join(f"{n} -> {n}/{ref_name}" + (f"^{p}" if p != 1 else "") for n, p in scaled.items())
+           or "no other term scaled")
+        + f"; {parent.n_constants} -> {child_mech.n_constants} free constants")
+    return Rewrite(move="vanish", steps=(species,), document=child, derivation=derivation,
+                   removed=(ref_name,), added=(), renamed=renamed, linear=linear,
+                   eliminated=_vanish_closed_form(child))
+
+
+def _vanish_closed_form(document: dict) -> dict[str, str]:
+    """sympy's closed form of each scaled coverage, for the REPORT only.
+
+    The integrator solves the algebraic rows by Newton on ln w; this is what a
+    reader expects to see beside them (for the vacancy, linear: w_* = N / D).
+    Empty where sympy finds no single positive root."""
+    try:
+        mech = mech_mod.from_document(document)
+        idx = {q["index"]: q["species"] for q in mech.quasi_steady}
+        theta = {a: sp.Symbol(f"theta_{_safe(n)}", positive=True)
+                 for a, n in enumerate(mech.adsorbates) if a not in idx}
+        w = {q["species"]: sp.Symbol(f"w_{_safe(q['species'])}", positive=True)
+             for q in mech.quasi_steady}
+        y = {g: sp.Symbol(f"y_{_safe(g)}", positive=True) for g in mech.gas}
+        k = {n: sp.Symbol(n, positive=True) for n in mech.constant_names}
+
+        def term(step, direction):
+            name = _term_constant(mech, step, direction)
+            v = sp.Integer(1) if name is None else k[name]
+            spec = step["reactants"] if direction == "forward" else step["products"]
+            for a, n in spec.items():
+                v = v * (w[idx[a]] ** n if a in idx else theta[a] ** n)
+            sites = step["rate_sites"] if direction == "forward" else step["sites_right"]
+            if sites:
+                v = v * (w["*"] ** sites if "*" in w else (1 - sum(theta.values())) ** sites)
+            gas = step["gas_reactant"] if direction == "forward" else step["gas_product"]
+            return v * (y[gas] if gas else 1)
+
+        rates = [term(s, "forward") - (term(s, "reverse") if s["reversible"] else 0)
+                 for s in mech.steps]
+        rows = []
+        for q in mech.quasi_steady:
+            if q["index"] is None:
+                net = sum(r * (s["sites_right"] - s["sites_left"]) for r, s in zip(rates, mech.steps))
+            else:
+                a = q["index"]
+                net = sum(r * (s["products"].get(a, 0) - s["reactants"].get(a, 0))
+                          for r, s in zip(rates, mech.steps))
+            rows.append(sp.expand(net))
+        solutions = sp.solve(rows, list(w.values()), dict=True)
+        if len(solutions) != 1:
+            return {}
+        return {str(sym): str(sp.simplify(expr)) for sym, expr in solutions[0].items()}
+    except Exception:                                     # noqa: BLE001 -- prose only
+        return {}
 
 
 # ---------------------------------------------------------------- sympy

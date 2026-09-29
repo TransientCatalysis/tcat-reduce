@@ -276,6 +276,17 @@ def enumerate_moves(document: dict) -> list[Move]:
     steps = _step_table(document)
     moves: list[Move] = []
     consumed: set[tuple] = set()
+    # Species limits: a coverage taken to zero with every term carrying it
+    # fast. Per-temperature only (the joint model refuses quasi-steady
+    # species). On a document that already has one, the step moves would
+    # renumber the steps its references name, so only species limits remain.
+    species_moves = [] if joint else [
+        Move("vanish", (x,), network.vanish_direction(document, x),
+             note=("the saturated surface: every site-consuming term fast, theta_* -> 0"
+                   if x == "*" else f"{x} quasi-steady: every term carrying it fast, theta -> 0"))
+        for x, _ref in network.vanishable_species(document)]
+    if document.get("mechanism", {}).get("quasi_steady"):
+        return species_moves
 
     def speed(i: int, reverse: bool = False) -> dict:
         if joint:
@@ -316,7 +327,11 @@ def enumerate_moves(document: dict) -> list[Move]:
         for p, c, x in network.lumpable_pairs(document):
             moves.append(Move("lump", (p, c), {f"K{p}": -1.0, f"k{c}": 1.0},
                               note=f"K{p} -> 0, k{c} -> inf at fixed product; {x} removed"))
-    return moves
+    # A species limit whose direction IS a step move's (a one-producer,
+    # irreversible-one-consumer intermediate: vanish(CO2*) == merge(4, 5)) is
+    # the same limit written with more machinery; the step move is kept.
+    taken = [m.direction for m in moves]
+    return moves + [m for m in species_moves if m.direction not in taken]
 
 
 def direction_sensitivity(jacobians, names: list[str], direction: dict) -> float:

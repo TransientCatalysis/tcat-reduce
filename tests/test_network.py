@@ -497,3 +497,68 @@ def test_the_joint_verdict_gates_on_the_certificate_before_the_ratio():
     assert joint_verdict(1.0, 1e-12, 0.5, 1.01) == ("accepted", "")
     assert joint_verdict(1.0, 1e-12, 1.005, 1.01) == ("accepted", "")
     assert joint_verdict(1.0, 1e-12, 1.5, 1.01) == ("rejected", "")
+
+
+# ------------------------------------------------ vanish: species limits
+
+
+def _merged_irreversible():
+    doc = network.make_irreversible(network.make_irreversible(_parent(), 4).document, 5).document
+    return network.apply(doc, "merge", (4, 5)).document
+
+
+def test_vanish_on_the_vacancy_is_the_saturated_surface_with_k1_as_the_unit():
+    rw = network.apply(_merged_irreversible(), "vanish", ("*",))
+    assert rw.removed == ("k1",) and rw.n_removed == 1
+    assert rw.linear == {"k2": {"k2": 1.0, "k1": -1.0}, "k3": {"k3": 1.0, "k1": -1.0}}
+    q = rw.document["mechanism"]["quasi_steady"]
+    assert q[0]["species"] == "*" and q[0]["reference"] == {"step": 1, "direction": "forward"}
+    # the closed form a reader expects: the vacancy's balance, linear in w
+    (expr,) = rw.eliminated.values()
+    assert "k_1*theta_CO_s" in expr and "y_CO" in expr
+    lineage = rw.document["extensions"]["parameter_lineage"]
+    assert lineage["k2"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
+
+
+def test_vanish_on_o_star_scales_the_quadratic_term_by_the_square_of_its_unit():
+    rw = network.apply(_merged_irreversible(), "vanish", ("O*",))
+    assert rw.removed == ("k4",)
+    assert rw.linear == {"k_3": {"k_3": 1.0, "k4": -2.0}}
+    assert network.vanish_direction(_merged_irreversible(), "O*") == {"k_3": 2.0, "k4": 1.0}
+
+
+def test_two_vanishes_compose_and_the_warm_start_is_the_embedding_point_of_both():
+    parent = _merged_irreversible()
+    a = network.apply(parent, "vanish", ("*",))
+    b = network.apply(a.document, "vanish", ("O*",))
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_data import validate_model_spec
+
+    assert mech_mod.from_document(b.document).constant_names == ("k_1", "k2", "k_2", "k3", "k_3")
+    assert validate_model_spec(b.document).ok
+    par = {"k1": 6.71, "k_1": 0.98, "k2": 5.39, "k_2": 1.07, "k3": 3.89, "k_3": 10.02, "k4": 5.44}
+    warm = b.warm_start(a.warm_start(par))
+    assert warm == pytest.approx({"k_1": 0.98, "k2": 5.39 - 6.71, "k_2": 1.07,
+                                  "k3": 3.89 - 6.71, "k_3": 10.02 - 2 * 5.44})
+
+
+def test_a_step_move_on_a_document_with_a_vanished_species_is_refused():
+    """The step moves renumber steps; the quasi-steady references are step numbers."""
+    a = network.apply(_merged_irreversible(), "vanish", ("*",))
+    with pytest.raises(ValueError, match="Take step limits before species limits"):
+        network.apply(a.document, "equilibrate", (2,))
+
+
+def test_a_species_already_vanished_or_never_produced_is_not_a_candidate():
+    a = network.apply(_merged_irreversible(), "vanish", ("*",))
+    names = [x for x, _ in network.vanishable_species(a.document)]
+    assert "*" not in names and "O*" in names
+    with pytest.raises(ValueError, match="cannot be taken to zero"):
+        network.apply(a.document, "vanish", ("*",))
+
+
+def test_a_joint_document_offers_no_species_limit():
+    thermo = SPECS / "model-spec-co-ox-thermo.json"
+    if not thermo.exists():
+        pytest.skip("thermo example not generated")
+    assert network.vanishable_species(json.loads(thermo.read_text("utf-8"))) == []

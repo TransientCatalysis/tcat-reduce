@@ -227,19 +227,21 @@ def test_the_candidate_cap_is_the_methods_constant():
 
 
 def test_a_flat_direction_no_move_covers_is_reported_as_unexplained():
+    """Two opposite-sign ratio changes (K1 up, K2 down at fixed speeds): no
+    limit of the grammar points there, so the report names it, with the
+    loadings reading of what it would have meant."""
     from tcat_reduce.propose import candidates_from_evidence
 
     doc = _irreversible_45()
     names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k5", "log10_scale"]
     ev = _Evidence(names, [_jacobian_with_null(names, [{"k5": 1.0}])])
     report = {"runs": [{"label": "r", "geometry": {"flat_directions": [
-        {"k1": 1.0, "k3": 1.0, "k_3": -1.0},      # an S1-speed-against-S3-equilibrium trade: no move
-        {"k1": -0.68, "k_1": -0.53, "k2": 0.76, "k_2": 1.0},      # the S1/S2 speed trade: cos 0.82 to equilibrate(2)
+        {"k1": 1.0, "k_1": -1.0, "k2": -1.0, "k_2": 1.0},   # no move: cos <= 0.36 to every one
+        {"k1": 0.9, "k2": 1.0, "k3": 0.95},                 # the saturated surface: vanish(*)
         {"k5": 1.0}]}}]}
     _c, _r, unexplained = candidates_from_evidence(doc, ev, report)
     assert [u["index"] for u in unexplained] == [0]
-    assert unexplained[0]["closest_move"] == "equilibrate(1,)" and unexplained[0]["cosine"] < 0.5
-    assert unexplained[0]["reading"] and "step 1" in unexplained[0]["limit"]
+    assert unexplained[0]["cosine"] < 0.5 and unexplained[0]["reading"]
 
 
 def test_the_joint_vocabulary_moves_a_steps_speed_through_its_prefactor():
@@ -255,3 +257,18 @@ def test_the_joint_vocabulary_moves_a_steps_speed_through_its_prefactor():
     eq = keys[("equilibrate", (2,))]
     assert len(eq) == 1 and next(iter(eq)).endswith("_k2")
     assert ("lump", (4, 5)) not in keys
+
+
+def test_the_saturated_surface_null_direction_proposes_the_vacancy_limit():
+    """The 186 C finding: after merge(4,5) the exact null direction is
+    k1 + k2 + k3 (every site-consuming term faster, the vacancy smaller)."""
+    from tcat_reduce.propose import candidates_from_evidence
+
+    doc = network.apply(_irreversible_45(), "merge", (4, 5)).document
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "log10_scale"]
+    ev = _Evidence(names, [_jacobian_with_null(names, [{"k1": 1.0, "k2": 1.0, "k3": 1.0},
+                                                        {"k_3": 2.0, "k4": 1.0}])])
+    candidates, ranking, _ = candidates_from_evidence(doc, ev)
+    assert {c.key for c in candidates} == {("vanish", ("*",)), ("vanish", ("O*",))}
+    assert all(r["sensitivity"] > 0.05 for r in ranking if r["move"] != "vanish"
+               or r["steps"] not in (["*"], ["O*"]))
