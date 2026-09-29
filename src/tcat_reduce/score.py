@@ -469,15 +469,21 @@ def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: floa
     """
     import concurrent.futures as cf
 
+    joint = getattr(evidence, "kind", "") == "joint"
+    serial = score_candidate_joint if joint else score_candidate
     if workers <= 1 or len(rewrites) <= 1:
-        return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
+        return [serial(rw, evidence, level=level, multistart=multistart, log=log)
                 for rw in rewrites]
-    # The residual closures are not picklable and a worker rebuilds them; ship
-    # the evidence without them.
-    portable = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
-                              log10=evidence.log10, log10_scale=evidence.log10_scale,
-                              rss_reported=evidence.rss_reported,
-                              rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
+    if joint:
+        # A JointEvidence is plain data (model arrays, mechanism document, runs).
+        portable = evidence
+    else:
+        # The residual closures are not picklable and a worker rebuilds them; ship
+        # the evidence without them.
+        portable = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
+                                  log10=evidence.log10, log10_scale=evidence.log10_scale,
+                                  rss_reported=evidence.rss_reported,
+                                  rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
     try:
         ctx = __import__("multiprocessing").get_context("spawn")
         with cf.ProcessPoolExecutor(max_workers=min(workers, len(rewrites)), mp_context=ctx) as pool:
@@ -487,7 +493,7 @@ def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: floa
     except Exception as exc:                          # noqa: BLE001 -- serial is always available
         if log:
             log(f"  parallel scoring unavailable ({type(exc).__name__}: {exc}); scoring serially")
-        return [score_candidate(rw, evidence, level=level, multistart=multistart, log=log)
+        return [serial(rw, evidence, level=level, multistart=multistart, log=log)
                 for rw in rewrites]
     if log:
         for s_ in scored:
@@ -498,6 +504,8 @@ def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: floa
 
 
 def _score_in_worker(rewrite, evidence, level, multistart):
+    if getattr(evidence, "kind", "") == "joint":
+        return score_candidate_joint(rewrite, evidence, level=level, multistart=multistart)
     return score_candidate(rewrite, evidence, level=level, multistart=multistart)
 
 

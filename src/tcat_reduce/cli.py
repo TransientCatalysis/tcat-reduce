@@ -219,10 +219,7 @@ def _reduce(ctx: RunContext) -> None:
                              "proposed_from": candidate.proposed_from,
                              "verdict": "rewrite-refused", "message": str(exc)})
                 ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
-        if joint:
-            scored_all = [score.score_candidate_joint(rw, evidence, log=ctx.log) for rw in rewrites]
-        else:
-            scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
+        scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
             if not rungs:
