@@ -233,9 +233,22 @@ def _reduce(ctx: RunContext) -> None:
         if not joint:
             # The winner's intervals and geometry come from a GUARDED refit; the
             # scoring fits carry none, by design. (The joint fitter guards every call.)
-            best = score.refit_with_guards(best, evidence)
-            ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
-                    f"ratio {best.ratio:.4f} -> {best.verdict}")
+            # A guarded refit that cannot certify its trajectory (fragile 47: the
+            # fitter REFUSES an inadmissible multistart) is a verdict on the
+            # candidate, recorded and minted, never a crash -- measured 2026-09-28
+            # on the closure spec's equilibrate(4), whose derived K4 sits at
+            # 1e14-1e24 and makes the DAE row (K Pf - Pr)/(1 + K) degenerate.
+            try:
+                best = score.refit_with_guards(best, evidence)
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
+                        f"ratio {best.ratio:.4f} -> {best.verdict}")
+            except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
+                best.verdict = "refit-inadmissible"
+                best.message = (f"the guarded refit of the winner failed: {type(exc).__name__}: "
+                                f"{str(exc)[:400]}")
+                best.results = []
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps}: guarded refit failed -> "
+                        f"{best.verdict}: {best.message[:200]}")
         for candidate, scored in zip(kept, scored_all):
             scan = None
             if candidate.proposed_from.get("kind") == "flat_direction" and not joint:
