@@ -43,12 +43,6 @@ def test_a_reverse_only_loading_is_recorded_not_proposed_because_it_breaks_closu
     assert found == [] and "k_2 -> 0" in extra[0]["limit"]
 
 
-def test_irreversible_can_be_switched_on_deliberately(monkeypatch):
-    monkeypatch.setattr(propose, "PROPOSE_IRREVERSIBLE", True)
-    found, extra = propose.proposals_for_loadings(_parent(), {"k_2": 1.0}, {})
-    assert _keys(found) == [("irreversible", (2,))] and extra == []
-
-
 def test_a_forward_only_loading_with_a_qss_partner_proposes_merge_else_records_an_unsupported_limit():
     # In the parent S5 is reversible: k5 alone is "remove step 5", not a move.
     found, extra = propose.proposals_for_loadings(_parent(), {"k5": 1.0}, {})
@@ -66,15 +60,17 @@ def test_a_constrained_or_equilibrated_step_is_never_proposed():
     closure = SPECS / "model-spec-co-ox-reversible.json"
     if closure.exists():
         doc = json.loads(closure.read_text("utf-8"))
+        # a closure-constrained step's reverse is derived, so its forward alone is
+        # its speed: unresolved -> equilibrate with K fixed by closure (2026-09-28)
         found, extra = propose.proposals_for_loadings(doc, {"k4": 1.0}, {})
-        assert found == [] and "thermodynamic_closure" in extra[0]["limit"]
+        assert _keys(found) == [("equilibrate", (4,))] and extra == []
 
 
-def test_one_direction_can_propose_several_moves_and_the_scale_is_ignored(monkeypatch):
-    monkeypatch.setattr(propose, "PROPOSE_IRREVERSIBLE", True)
-    found, _ = propose.proposals_for_loadings(
-        _parent(), {"log10_k1": 0.9, "log10_k_1": 1.0, "log10_k_2": 0.8, "log10_scale": 0.5}, {})
-    assert _keys(found) == [("equilibrate", (1,)), ("irreversible", (2,))]
+def test_one_direction_can_propose_several_moves_and_the_scale_is_ignored():
+    doc = network.make_irreversible(_parent(), 5).document
+    found, extra = propose.proposals_for_loadings(
+        doc, {"log10_k1": 0.9, "log10_k_1": 1.0, "log10_k5": 1.0, "log10_k_4": 0.9, "log10_scale": 0.5}, {})
+    assert _keys(found) == [("qss", (4, 5)), ("equilibrate", (1,))] and extra == []
 
 
 def test_candidates_from_report_reads_the_flattest_direction_first_and_deduplicates():

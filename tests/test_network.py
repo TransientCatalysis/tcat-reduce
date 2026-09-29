@@ -176,7 +176,8 @@ def test_the_sympy_rate_law_of_an_equilibrated_step_matches_the_dae_integrator_n
 
 def test_apply_dispatches_by_move_name_and_refuses_an_unknown_one():
     assert network.apply(_parent(), "equilibrate", (2,)).move == "equilibrate"
-    assert network.apply(_parent(), "irreversible", (2,)).move == "irreversible"
+    with pytest.raises(ValueError, match="unknown move"):
+        network.apply(_parent(), "irreversible", (2,))       # not a move: it breaks closure
     with pytest.raises(ValueError, match="unknown move"):
         network.apply(_parent(), "remove", (2,))
 
@@ -254,7 +255,10 @@ def _rung_irr5():
 def test_qss_candidates_names_a_single_producer_single_consumer_intermediate():
     from tcat_reduce import qss
 
-    assert qss.qss_candidates(_parent()) == []                       # S5 reversible: two producers of CO2*
+    # S5 reversible is fine since 2026-09-28 (the consumer's reverse becomes the
+    # lumped step's reverse); CO* is not a candidate because S4's forward side
+    # carries O* beside it, which the 1 + Q m grammar cannot write.
+    assert qss.qss_candidates(_parent()) == [("CO2*", 4, 5)]
     assert qss.qss_candidates(_rung_irr5()) == [("CO2*", 4, 5)]
     assert qss.qss_candidates(_rung3()) == []                        # S4 equilibrated: lump's case
 
@@ -311,7 +315,7 @@ def test_qss_refuses_an_intermediate_that_is_not_a_single_pair():
     from tcat_reduce import qss
 
     with pytest.raises(ValueError, match="candidates here"):
-        qss.qss_lump(_parent(), "CO2*")
+        qss.qss_lump(_parent(), "O*")           # two producers (S3 makes two), one consumer
 
 
 def test_every_rewrite_records_its_constants_lineage_for_the_fitters_seed():
@@ -325,3 +329,131 @@ def test_every_rewrite_records_its_constants_lineage_for_the_fitters_seed():
         {"kind": "ratio", "of": ["k_4", "k5"]}
     merged = network.merge_steps(network.make_irreversible(_parent(), 5).document, 4, 5)
     assert merged.document["extensions"]["parameter_lineage"]["k4"] == {"kind": "same", "of": ["k4"]}
+
+
+# ------------------------------------------- reversible, closure and joint (2026-09-28)
+
+CLOSURE = SPECS / "model-spec-co-ox-reversible.json"
+THERMO = SPECS / "model-spec-co-ox-thermo.json"
+
+
+def _closure():
+    if not CLOSURE.exists():
+        pytest.skip("closure example not generated")
+    return json.loads(CLOSURE.read_text("utf-8"))
+
+
+def _thermo():
+    if not THERMO.exists():
+        pytest.skip("thermo example not generated")
+    return json.loads(THERMO.read_text("utf-8"))
+
+
+def test_the_quasi_steady_lump_of_a_reversible_consumer_keeps_a_lumped_reverse_and_sympy_certifies_it():
+    """CO2* quasi-steady with S5 reversible: the merged step is reversible, its
+    reverse k_-4 k_-5 / k_5 (detailed balance on the Briggs-Haldane numerator),
+    so no irreversibility is assumed and closure survives. Net one parameter."""
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_parent(), "CO2*")
+    step = rw.document["mechanism"]["steps"][3]
+    assert step["equation"] == "CO* + O* -> CO2 + 2 *" and step["reversible"] is True
+    assert "constraint" not in step
+    assert [p["name"] for p in rw.document["free_parameters"]] == \
+        ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "Q4a"]
+    assert rw.removed == ("k_4", "k5", "k_5") and rw.added == ("Q4a", "k_4") and rw.n_removed == 1
+    lineage = rw.document["extensions"]["parameter_lineage"]
+    assert lineage["k_4"] == {"kind": "product", "of": ["k_4", "k_5"], "over": ["k5"]}
+    assert lineage["Q4a"] == {"kind": "ratio", "of": ["k_4", "k5"]}
+    assert "could not certify" not in rw.derivation
+    warm = rw.warm_start({"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
+                          "k4": 4.0, "k_4": 4.5, "k5": 3.0, "k_5": 1.0})
+    assert warm["Q4a"] == pytest.approx(1.5) and warm["k_4"] == pytest.approx(4.5 + 1.0 - 3.0)
+
+
+def test_the_reversible_briggs_haldane_child_integrates_and_is_the_fast_intermediate_limit_of_its_parent():
+    jnp = pytest.importorskip("jax.numpy")
+    from tcat_kinetics import integrate as it
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_parent(), "CO2*")
+    parent = mech_mod.from_document(_parent())
+    child = mech_mod.from_document(rw.document)
+    base = {"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
+            "k4": 2.0, "k_4": 3.0, "k5": 3.0, "k_5": 1.0}
+    n = 401
+    co = 0.01 + 0.004 * np.sign(np.sin(np.arange(n) * 0.05))
+    y = jnp.asarray(np.column_stack([co, np.full(n, 0.19), np.full(n, 0.02)]))   # CO2 present: the reverse acts
+    integ_c, _ = it.compile_integrator(child)
+    warm = rw.warm_start(base)
+    traj_c, worst_c = integ_c(10.0 ** jnp.asarray([warm[k] for k in child.constant_names]), y, 0.05, jnp.zeros(3))
+    assert float(worst_c) < 1e-9
+    integ_p, _ = it.compile_integrator(parent)
+    gaps = []
+    for m in (2.0, 4.0, 6.0):
+        # k5 -> inf at fixed Q = k_4/k5 (k_4 scales with it) and fixed K_rev = k_4 k_5/k5 (k_5 stays)
+        at = dict(base); at["k5"] = base["k5"] + m; at["k_4"] = base["k_4"] + m
+        traj_p, worst_p = integ_p(10.0 ** jnp.asarray([at[k] for k in parent.constant_names]), y, 0.05, jnp.zeros(4))
+        assert float(worst_p) < 1e-6
+        gaps.append(float(jnp.max(jnp.abs(traj_p[:, :3] - traj_c))))
+    assert gaps[0] > gaps[1] > gaps[2] and gaps[2] < 1e-4, gaps
+
+
+def test_the_quasi_steady_lump_on_a_closure_specification_inherits_the_closure():
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_kinetics import thermo
+    from tcat_reduce import qss
+
+    rw = qss.qss_lump(_closure(), "CO2*")
+    step = rw.document["mechanism"]["steps"][3]
+    assert step["reversible"] is True and step["constraint"]["kind"] == "thermodynamic_closure"
+    child = mech_mod.from_document(rw.document)
+    assert child.constant_names == ("k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "Q4a")
+    assert child.derived_names == ("k_4~closure",)
+    assert rw.removed == ("k5", "k_5") and rw.added == ("Q4a",) and rw.n_removed == 1
+    cm = thermo.closure_map(child, 460.0)
+    assert cm.derived_names == ("k_4~closure",)
+
+
+def test_equilibrating_a_closure_step_removes_only_its_forward_and_derives_its_K():
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_reduce import network
+
+    rw = network.equilibrate(_closure(), 4)
+    constraint = rw.document["mechanism"]["steps"][3]["constraint"]
+    assert constraint["kind"] == "thermodynamic_closure" and constraint["equilibrated"] is True
+    assert rw.removed == ("k4",) and rw.added == () and rw.n_removed == 1
+    child = mech_mod.from_document(rw.document)
+    assert "k4" not in child.constant_names and child.derived_names == ("K4~closure",)
+    assert [p["name"] for p in rw.document["free_parameters"]] == list(child.constant_names)
+
+
+def test_a_joint_specification_rewrites_its_physical_parameters_under_every_move():
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_reduce import network, qss
+
+    parent = build_from_spec(mech_mod.from_document(_thermo()), [])
+    qe = network.equilibrate(_thermo(), 2)
+    names = [p["name"] for p in qe.document["free_parameters"]]
+    assert "log10A_k2" not in names and "Ea_k2" not in names and not any(n.startswith("K") for n in names)
+    child = build_from_spec(mech_mod.from_document(qe.document), [])
+    assert child.n_params == parent.n_params - 2 and set(child.names) == set(names) | {"log10_scale"}
+
+    bh = qss.qss_lump(_thermo(), "CO2*")
+    names = [p["name"] for p in bh.document["free_parameters"]]
+    assert not any(n.endswith("_k5") or n.endswith("CO2*") for n in names)
+    assert names[-2:] == ["dH_Q4a", "dS_Q4a"]
+    child = build_from_spec(mech_mod.from_document(bh.document), [])
+    assert child.n_params == parent.n_params - 2 and child.q_names == ("Q4a",)
+    assert set(child.names) == set(names) | {"log10_scale"}
+
+
+def test_a_joint_flat_direction_is_read_into_the_step_and_adsorbate_vocabulary():
+    from tcat_reduce import propose
+
+    found, extra = propose.proposals_for_loadings(_thermo(), {"log10A_k3": 0.8, "Ea_k3": -0.6}, {})
+    assert [c.key for c in found] == [("equilibrate", (3,))]
+    found, extra = propose.proposals_for_loadings(_thermo(), {"dH_CO2*": 0.7, "dS_CO2*": 0.7}, {})
+    assert [c.key for c in found] == [("qss", (4, 5))] and found[0].proposed_from["species"] == "CO2*"

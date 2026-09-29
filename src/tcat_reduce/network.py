@@ -12,7 +12,8 @@ Three moves, each a LIMIT of the parent rather than an approximation of it --
 that is the Manifold Boundary property (Transtrum & Qiu 2014, 2016), and it is
 what makes the child comparable with the parent through the same fitter:
 
-    irreversible(i)   k_-i -> 0                        the step loses its reverse
+    (no irreversible move: k_-i -> 0 breaks thermodynamic closure; `make_irreversible`
+     below is a fixture helper for specifications written that way by hand)
     equilibrate(i)    k_i, k_-i -> inf at fixed K_i    the step becomes an algebraic
                                                        constraint; when it joins two
                                                        adsorbates this IS species
@@ -50,7 +51,7 @@ import sympy as sp
 
 from tcat_kinetics import mechanism as mech_mod
 
-MOVES = ("equilibrate", "irreversible", "merge", "lump", "qss")
+MOVES = ("equilibrate", "merge", "lump", "qss")
 
 _NAME = re.compile(r"^(k|k_|K|Q)(\d+)([a-z]?)$")
 
@@ -118,6 +119,12 @@ class Rewrite:
                 producer, consumer = self.steps
                 out[name] = (float(parent_log10[f"k_{producer}"])
                              - float(parent_log10[f"k{consumer}"]))
+            elif self.move == "qss" and kind == "reverse":
+                # the lumped reverse: k_-p k_-j / k_j (reversible Briggs-Haldane)
+                producer, consumer = self.steps
+                out[name] = (float(parent_log10[f"k_{producer}"])
+                             + float(parent_log10[f"k_{consumer}"])
+                             - float(parent_log10[f"k{consumer}"]))
         return out
 
 
@@ -132,6 +139,53 @@ def _step(document: dict, number: int) -> dict:
     if not 1 <= number <= len(steps):
         raise ValueError(f"step {number} does not exist; the mechanism has {len(steps)} steps")
     return steps[number - 1]
+
+
+def is_joint(document: dict) -> bool:
+    """A specification fitted JOINTLY across temperature declares physical
+    parameters ((log10A, Ea) or (dS#, dH#) per step, (dH, dS) per adsorbate)
+    instead of rate constants; its `free_parameters` are rewritten by a
+    different rule (`joint_free_parameters`)."""
+    return bool(document.get("thermodynamics"))
+
+
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+)$")
+_PHYSICAL_ADS = re.compile(r"^(dH|dS)_(.+\*)$")
+
+
+def joint_free_parameters(document: dict, child_name, *, dropped_adsorbates=(),
+                          q_names=()) -> list[dict]:
+    """The child's physical parameter list under one move.
+
+    A step's (prefactor, barrier) pair follows the step's forward constant
+    through `child_name` (renamed with the step, dropped when the step lost its
+    kinetics -- equilibrated, or merged away); an adsorbate's (dH, dS) pair is
+    dropped with the adsorbate; a Briggs-Haldane constant Q gets its own
+    (dH_Q, dS_Q) pair, bounds left to the model's defaults. An equilibrated
+    step adds NOTHING: its K is the fitted thermochemistry, which is the point.
+    """
+    out = []
+    for entry in document.get("free_parameters", []):
+        name = entry["name"]
+        m = _PHYSICAL_STEP.match(name)
+        if m:
+            new = child_name(m.group(2))
+            if new is None:
+                continue
+            entry = copy.deepcopy(entry)
+            entry["name"] = f"{m.group(1)}_{new}"
+            out.append(entry)
+            continue
+        m = _PHYSICAL_ADS.match(name)
+        if m and m.group(2) in dropped_adsorbates:
+            continue
+        out.append(copy.deepcopy(entry))
+    for q in q_names:
+        out.append({"name": f"dH_{q}",
+                    "description": f"enthalpy of the Briggs-Haldane ratio {q} (a barrier difference)"})
+        out.append({"name": f"dS_{q}",
+                    "description": f"entropy of the Briggs-Haldane ratio {q}"})
+    return out
 
 
 def _declared(document: dict) -> dict[str, dict]:
@@ -223,10 +277,40 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     """k_i, k_-i -> inf at fixed K_i = k_i / k_-i: the step becomes a constraint."""
     parent = mech_mod.from_document(document)
     step = _step(document, step_number)
-    _require_plain_reversible(step, step_number, "equilibrate")
     i = step_number
+    constraint = step.get("constraint") or {}
+    closure = constraint.get("kind") == "thermodynamic_closure" and not constraint.get("equilibrated")
+    if not closure:
+        _require_plain_reversible(step, step_number, "equilibrate")
     child = copy.deepcopy(document)
     _strip_lineage(child)
+    if closure:
+        # The step's reverse was already DERIVED by closure; equilibrating it
+        # removes the forward too, and K is what closure fixes. One parameter
+        # fewer, no K added, the cycle constraint untouched.
+        child["mechanism"]["steps"][i - 1]["constraint"]["equilibrated"] = True
+        child["mechanism"]["steps"][i - 1]["constraint"]["notes"] = (
+            (constraint.get("notes") or "") + f" Quasi-equilibrated: k{i} -> inf with K{i} "
+            "fixed by closure; the step's net rate is the multiplier that keeps the relation "
+            "satisfied.").strip()
+        if is_joint(document):
+            child["free_parameters"] = joint_free_parameters(
+                document, lambda n: None if n == f"k{i}" else n)
+        else:
+            child["free_parameters"] = [copy.deepcopy(p) for p in document.get("free_parameters", [])
+                                        if p["name"] != f"k{i}"]
+        child["spec_id"] = f"{document['spec_id']}-qe{i}"
+        child["name"] = f"{document.get('name', document['spec_id'])}; step {i} quasi-equilibrated"
+        child_mech = mech_mod.from_document(child)
+        renamed = {n: n for n in parent.constant_names if n != f"k{i}"}
+        record_lineage(child, renamed, {})
+        relations, eliminated, rate_law = symbolic_reduction(child)
+        derivation = (f"quasi-equilibrium limit of step {i} ({step.get('name', step['equation'])}): "
+                      f"k{i} -> inf with K{i} fixed by thermodynamic closure; "
+                      f"{parent.n_constants} -> {child_mech.n_constants} free constants")
+        return Rewrite(move="equilibrate", steps=(i,), document=child, derivation=derivation,
+                       removed=(f"k{i}",), added=(), renamed=renamed,
+                       relations=relations, eliminated=eliminated, rate_law=rate_law)
     child["mechanism"]["steps"][i - 1]["constraint"] = {
         "kind": "equilibrated",
         "notes": (f"quasi-equilibrium limit of the parent: k{i}, k_{i} -> inf at fixed "
@@ -259,6 +343,9 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     if not any(p["name"] == f"K{i}" for p in params):
         params.append(entry)
     child["free_parameters"] = params
+    if is_joint(document):
+        child["free_parameters"] = joint_free_parameters(
+            document, lambda n: None if n in (f"k{i}", f"k_{i}") else n)
     child["spec_id"] = f"{document['spec_id']}-qe{i}"
     child["name"] = f"{document.get('name', document['spec_id'])}; step {i} quasi-equilibrated"
     child_mech = mech_mod.from_document(child)
@@ -404,6 +491,9 @@ def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
         entry["name"] = new
         params.append(entry)
     child["free_parameters"] = params
+    if is_joint(document):
+        child["free_parameters"] = joint_free_parameters(document, child_name,
+                                                         dropped_adsorbates=(x_name,))
     child["spec_id"] = f"{document['spec_id']}-merge{producer}{consumer}"
     child["name"] = (f"{document.get('name', document['spec_id'])}; steps {producer} and "
                      f"{consumer} merged, {x_name} removed")
@@ -565,6 +655,9 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     child_mech = mech_mod.from_document(child)
     assert child_mech.constant_names == tuple(p_["name"] for p_ in params), (
         child_mech.constant_names, [p_["name"] for p_ in params])
+    if is_joint(document):
+        raise ValueError("lump: a joint (thermodynamic) specification has no equilibrated step "
+                         "with a free K to lump through; use qss, whose Q -> inf corner is this limit")
     record_lineage(child, renamed, {f"k{producer}": {"kind": "product",
                                                      "of": [f"K{producer}", f"k{consumer}"]}})
     derivation = (f"fixed-product limit of the equilibrated step {producer} ({p['name']}) and step "
@@ -596,9 +689,6 @@ def apply(document: dict, move: str, steps: tuple[int, ...]) -> Rewrite:
     if move == "equilibrate":
         (i,) = steps
         return equilibrate(document, i)
-    if move == "irreversible":
-        (i,) = steps
-        return make_irreversible(document, i)
     if move == "merge":
         p, c = steps
         return merge_steps(document, p, c)

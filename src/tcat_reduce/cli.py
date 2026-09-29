@@ -135,11 +135,16 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
         raise ToolError(f"input 1 ({ctx.inputs[1]}) has no report.json; is it a fit artifact?")
     report = json.loads((fit_dir / "report.json").read_text(encoding="utf-8"))
     if "runs" not in report:
-        raise ToolError(
-            "input 1 is a joint (thermodynamically consistent) fit; this method reduces "
-            "per-temperature fits, whose per-run geometry is the evidence it reads. The "
-            "joint parameterisation carries an equilibrated step naturally (log10 K from "
-            "the fitted dH, dS) and is a named follow-up.")
+        # a JOINT fit: one geometry over the campaign; its Jacobian audit is the
+        # certificate the per-run path reads per run
+        if "parameters" not in report or "geometry" not in report:
+            raise ToolError(f"input 1 ({ctx.inputs[1]}) is neither a per-temperature nor a joint fit report")
+        if report.get("jacobian_source") in (None, "none"):
+            raise ToolError(
+                "the joint parent fit's Jacobian is unverifiable (jacobian_source 'none'), so its "
+                "flat directions are not evidence; refit the parent anchored on a per-temperature "
+                "fit of a nested mechanism.")
+        return record, report, None
     for entry in report["runs"]:
         worst = entry.get("newton_residual_max")
         if worst is None or not np.isfinite(worst) or worst > NEWTON_ADMISSIBLE:
@@ -169,20 +174,23 @@ def _reduce(ctx: RunContext) -> None:
             f"{parent.spec_id} asks for the axially-dispersed bed; this method scores "
             "candidates through the gradientless fitter, whose DAE path is where "
             "quasi-equilibrated steps are integrated today. The bed is a named follow-up.")
-    if spec_thermodynamics(parent) is not None:
-        raise ToolError(
-            f"{parent.spec_id} carries a thermodynamics block (joint fit); see the joint "
-            "refusal on the evidence input.")
+    joint = spec_thermodynamics(parent) is not None
     record, report, ensemble = _load_evidence(ctx, parent_document)
-    ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, {parent.n_constants} free "
-            f"constants; evidence {ctx.inputs[1]} over {len(report['runs'])} runs")
-
+    if joint != ("runs" not in report):
+        raise ToolError(
+            f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
+            f"evidence is a {'per-temperature' if joint else 'joint'} fit; a reduction is a "
+            "statement about one parameterisation. Reduce against a fit of this specification.")
     runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, "
+            + (f"{len(parent_document.get('free_parameters', []))} physical parameters, joint"
+               if joint else f"{parent.n_constants} free constants")
+            + f"; evidence {ctx.inputs[1]} over {len(runs)} runs")
     try:
-        evidence = score.parent_evidence(parent, runs, report, settings)
+        evidence = (score.joint_evidence if joint else score.parent_evidence)(parent, runs, report, settings)
     except score.EvidenceMismatch as exc:
         raise ToolError(str(exc)) from exc
-    ctx.log("parent residual reproduced on every run; n_eff "
+    ctx.log("parent residual reproduced; n_eff "
             + ", ".join(f"{n:.0f}" for n in evidence.n_eff))
 
     target = ctx.parameters.get("target_parameters")
@@ -211,7 +219,10 @@ def _reduce(ctx: RunContext) -> None:
                              "proposed_from": candidate.proposed_from,
                              "verdict": "rewrite-refused", "message": str(exc)})
                 ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
-        scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
+        if joint:
+            scored_all = [score.score_candidate_joint(rw, evidence, log=ctx.log) for rw in rewrites]
+        else:
+            scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
             if not rungs:
@@ -219,14 +230,15 @@ def _reduce(ctx: RunContext) -> None:
             stop_reason = "no candidate of the last accepted rung could be refitted"
             break
         best = min(scorable, key=lambda s: s.ratio)
-        # The winner's intervals and geometry come from a GUARDED refit; the
-        # scoring fits carry none, by design.
-        best = score.refit_with_guards(best, evidence)
-        ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
-                f"ratio {best.ratio:.4f} -> {best.verdict}")
+        if not joint:
+            # The winner's intervals and geometry come from a GUARDED refit; the
+            # scoring fits carry none, by design. (The joint fitter guards every call.)
+            best = score.refit_with_guards(best, evidence)
+            ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
+                    f"ratio {best.ratio:.4f} -> {best.verdict}")
         for candidate, scored in zip(kept, scored_all):
             scan = None
-            if candidate.proposed_from.get("kind") == "flat_direction":
+            if candidate.proposed_from.get("kind") == "flat_direction" and not joint:
                 scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
             rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
                                      direction_scan_result=scan))
@@ -248,8 +260,12 @@ def _reduce(ctx: RunContext) -> None:
             break
         # The next rung's evidence is this rung's refit: its FitResults carry
         # the geometry the proposer reads, and its residual is the new parent's.
-        evidence = score.evidence_from_results(child, runs, best.results, settings)
-        report = {"runs": [r.as_dict() for r in best.results]}
+        if joint:
+            evidence = score.evidence_from_joint_result(child, runs, best.results[0], settings)
+            report = score.joint_report(best.results[0], evidence.model)
+        else:
+            evidence = score.evidence_from_results(child, runs, best.results, settings)
+            report = {"runs": [r.as_dict() for r in best.results]}
         ensemble = None
     final = rungs[-1]
     child_document = dict(final["child_document"])
@@ -278,6 +294,7 @@ def _reduce(ctx: RunContext) -> None:
         json.dumps(child_document, indent=2) + "\n", encoding="utf-8")
     payload = {
         "method": method,
+        "parameterisation": "joint" if joint else "per-temperature",
         "parent_spec_id": parent.spec_id,
         "parent_artifact": ctx.inputs[0],
         "evidence_artifact": ctx.inputs[1],

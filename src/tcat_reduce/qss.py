@@ -64,10 +64,13 @@ def qss_candidates(document: dict) -> list[tuple[str, int, int]]:
     """(intermediate, producer, consumer) triples the engine can act on.
 
     X qualifies when exactly one step produces it (forward, stoichiometry 1) and
-    exactly one OTHER, irreversible step consumes it (forward, stoichiometry 1);
-    the producer may be reversible (its reverse is the Briggs-Haldane
-    denominator term) and must be a plain kinetic step. An equilibrated producer
-    is `lump`'s case, a many-producer intermediate the next engine's.
+    exactly one OTHER step consumes it (forward, stoichiometry 1). Either step
+    may be reversible: the producer's reverse is the Briggs-Haldane denominator
+    term, the consumer's reverse the lumped step's reverse (k_-p k_-j / k_j,
+    detailed balance on the numerator). Either may carry a thermodynamic-closure
+    constraint, which the merged step inherits (its reverse stays derived). An
+    EQUILIBRATED step is not a kinetic step and is `lump`'s case; a
+    many-producer intermediate is the next engine's.
     """
     mech = mech_mod.from_document(document)
     out = []
@@ -77,9 +80,16 @@ def qss_candidates(document: dict) -> list[tuple[str, int, int]]:
         if len(producers) != 1 or len(consumers) != 1:
             continue
         p, c = producers[0], consumers[0]
-        if p is c or p["constraint"] or c["reversible"] or c["constraint"]:
+        if p is c or p["equilibrium_index"] is not None or c["equilibrium_index"] is not None:
             continue
         if p["products"][a] != 1 or c["reactants"][a] != 1:
+            continue
+        if c["reactants"] != {a: 1} or c["sites_left"] or c["gas_reactant"]:
+            # The structured law has denominator 1 + Q m_p'. That is the
+            # Briggs-Haldane form only when the consumer's forward side is X
+            # ALONE; with a co-reactant m_j' the denominator is m_j' + Q m_p',
+            # which this grammar cannot write (and which sympy would refuse to
+            # certify, but a refused certificate must not ship a wrong child).
             continue
         if p["gas_reactant"] and c["gas_reactant"]:
             continue
@@ -130,8 +140,18 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
         "equation": equation,
         "name": f"{raw_p.get('name', f'step {producer}')} + {raw_c.get('name', f'step {consumer}')}, "
                 f"{species} quasi-steady (Briggs-Haldane)",
-        "reversible": False,
+        "reversible": bool(c["reversible"]),
     }
+    closure = next((copy.deepcopy(raw[key]) for raw, key in ((raw_p, "constraint"), (raw_c, "constraint"))
+                    if raw.get(key) and raw[key]["kind"] == "thermodynamic_closure"), None)
+    if closure and c["reversible"]:
+        # The merged step's reverse is k_-p k_-j / k_j, and the cycle constraint
+        # that fixed one of those fixes it: derived by closure, as before.
+        closure.pop("equilibrated", None)
+        closure["notes"] = ((closure.get("notes") or "")
+                            + f" Inherited through the quasi-steady state of {species}: the "
+                            "lumped reverse k_-p k_-j / k_j is derived, not fitted.").strip()
+        merged["constraint"] = closure
     q_name = None
     if p["reversible"]:
         # The producer's reverse consumes X on the product side: its monomial
@@ -158,6 +178,9 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
     child["mechanism"]["adsorbates"] = [a for a in child["mechanism"]["adsorbates"]
                                         if a["name"] != species]
 
+    lumped_reverse = bool(c["reversible"]) and c["reverse_index"] is not None \
+        and c["reverse_index"] < parent.n_constants and closure is None
+
     def child_name(name):
         parsed = network.constant_step(name)
         if parsed is None:
@@ -166,6 +189,7 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
         if step == consumer:
             return None
         if step == producer:
+            # the child's k_-p is a DIFFERENT quantity (k_-p k_-j / k_j): added, not renamed
             return f"k{producer}" if kind == "forward" else None
         if step > consumer:
             step -= 1
@@ -187,6 +211,17 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
             continue
         e = copy.deepcopy(e); e["name"] = new
         params.append(e)
+        if new == f"k{producer}" and lumped_reverse:
+            # packed by the parser right after the forward, BEFORE the denominator constant
+            rev_p, rev_c, fwd_c = (declared.get(f"k_{producer}", {}), declared.get(f"k_{consumer}", {}),
+                                   declared.get(f"k{consumer}", {}))
+            entry = {"name": f"k_{producer}",
+                     "description": f"reverse of the lumped step, k_{producer} k_{consumer} / k{consumer} "
+                                    f"of the parent (detailed balance on the Briggs-Haldane numerator)"}
+            if all(x.get("bounds") for x in (rev_p, rev_c, fwd_c)):
+                entry["bounds"] = [float(rev_p["bounds"][0]) + float(rev_c["bounds"][0]) - float(fwd_c["bounds"][1]),
+                                   float(rev_p["bounds"][1]) + float(rev_c["bounds"][1]) - float(fwd_c["bounds"][0])]
+            params.append(entry)
         if new == f"k{producer}" and q_name:
             rev, fwd_c = declared.get(f"k_{producer}", {}), declared.get(f"k{consumer}", {})
             q = {"name": q_name, "description": f"Briggs-Haldane ratio k_{producer}/k{consumer} "
@@ -199,16 +234,23 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
                 q["units"] = units
             params.append(q)
     child["free_parameters"] = params
+    if network.is_joint(document):
+        child["free_parameters"] = network.joint_free_parameters(
+            document, child_name, dropped_adsorbates=(species,), q_names=(q_name,) if q_name else ())
     child["spec_id"] = f"{document['spec_id']}-qss{producer}{consumer}"
     child["name"] = (f"{document.get('name', document['spec_id'])}; {species} quasi-steady, "
                      f"steps {producer} and {consumer} merged")
     child_mech = mech_mod.from_document(child)
-    assert child_mech.constant_names == tuple(e["name"] for e in params), (
+    assert network.is_joint(document) or child_mech.constant_names == tuple(e["name"] for e in params), (
         child_mech.constant_names, [e["name"] for e in params])
-    added = (q_name,) if q_name else ()
-    network.record_lineage(child, renamed,
-                           {q_name: {"kind": "ratio", "of": [f"k_{producer}", f"k{consumer}"]}}
-                           if q_name else {})
+    added = ((q_name,) if q_name else ()) + ((f"k_{producer}",) if lumped_reverse else ())
+    lineage = {}
+    if q_name:
+        lineage[q_name] = {"kind": "ratio", "of": [f"k_{producer}", f"k{consumer}"]}
+    if lumped_reverse:
+        lineage[f"k_{producer}"] = {"kind": "product", "of": [f"k_{producer}", f"k_{consumer}"],
+                                    "over": [f"k{consumer}"]}
+    network.record_lineage(child, renamed, lineage)
 
     # ---- sympy: derive, and certify the structure ------------------------------
     relation, eliminated, law = symbolic_qss(document, species)
@@ -293,6 +335,7 @@ def _certify(child, producer, law, ads, x) -> bool:
         theta_v = 1 - sum(theta.values())
         y = {name: rng.uniform(0.01, 0.3) for name in child.gas}
         kp, kj, Q = 10 ** rng.uniform(-1, 3), 1e14, 10 ** rng.uniform(-2, 2)
+        k_rev_c = 10 ** rng.uniform(-1, 2)            # the consumer's reverse, if it has one
         # EXACT rationals into sympy, never floats: the surd cancels to ~1e-28 of
         # its terms at k_j = 1e14, and a 15-digit Float input turns that into
         # noise (measured: 3e-2 relative from floats, 5e-13 from rationals).
@@ -300,6 +343,10 @@ def _certify(child, producer, law, ads, x) -> bool:
         numbers = {by_name[f"k{producer}"]: R(kp), consumer_k: R(int(kj))}
         if f"k_{producer}" in by_name:
             numbers[by_name[f"k_{producer}"]] = R(Q) * R(int(kj))
+        consumer_rev = next((sym for name, sym in by_name.items()
+                             if re.fullmatch(r"k_\d+", name) and name != f"k_{producer}"), None)
+        if consumer_rev is not None:
+            numbers[consumer_rev] = R(k_rev_c)
         for name, sym in by_name.items():
             if name.startswith("theta_"):
                 species = next(a for a in ads if f"theta_{network._safe(a)}" == name)
@@ -314,6 +361,15 @@ def _certify(child, producer, law, ads, x) -> bool:
         value *= theta_v ** step["rate_sites"]
         if step["gas_reactant"]:
             value *= y[step["gas_reactant"]]
+        if step["reverse_index"] is not None and consumer_rev is not None:
+            # reversible Briggs-Haldane: the numerator carries K_rev Pr with K_rev = Q k_-j
+            rev = Q * k_rev_c
+            for idx, n in step["products"].items():
+                rev *= theta[child.adsorbates[idx]] ** n
+            rev *= theta_v ** step["sites_right"]
+            if step["gas_product"]:
+                rev *= y[step["gas_product"]]
+            value -= rev
         if step["denominator"]:
             den = step["denominator"]["constant_term"]
             for term in step["denominator"]["terms"]:

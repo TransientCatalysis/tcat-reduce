@@ -180,6 +180,160 @@ def evidence_from_results(mech, runs: list, results: list, settings: dict) -> Pa
                           n_eff=n_eff, residual_fns=fns)
 
 
+# ------------------------------------------------------------------ joint fits
+
+@dataclass
+class JointEvidence:
+    """A JOINT (thermodynamically consistent) fit as the parent: one parameter
+    vector over every run, physical names. Same duties as `ParentEvidence`
+    (reproduce the optimum, hold it to the report, carry n_eff per run), a
+    different parameter space -- the reduction removes (prefactor, barrier) and
+    (dH, dS) PAIRS, and an equilibrated step costs nothing but its pair."""
+    mech: object
+    runs: list
+    settings: dict
+    model: object
+    theta: np.ndarray
+    rss_reported: list[float]
+    rss_recomputed: list[float]
+    n_eff: list[float]
+    kind: str = "joint"
+
+    @property
+    def rss_total(self) -> float:
+        return float(sum(self.rss_recomputed))
+
+    @property
+    def n_parameters(self) -> int:
+        return int(self.model.n_params)
+
+    @property
+    def log10(self) -> list[dict[str, float]]:
+        """The parent's RATE CONSTANTS at each run temperature, by name -- what
+        `Rewrite.warm_start` and the report read; derived slots included."""
+        names = tuple(self.mech.constant_names) + tuple(self.mech.derived_names)
+        out = []
+        for r, run in enumerate(self.runs):
+            k = np.asarray(self.model.log10_constants(
+                np.asarray(self.theta), run.temperature_K, self.model.gas_terms[r]))
+            out.append(dict(zip(names, map(float, k))))
+        return out
+
+    @property
+    def log10_scale(self) -> list[float]:
+        return [float(self.theta[-1])] * len(self.runs)
+
+
+def joint_residuals(model, theta) -> list[np.ndarray]:
+    """Per-run plain residuals of a joint model at `theta` -- the computation
+    `tcat_fit.joint.fit_joint` minimises, split by run."""
+    import jax.numpy as jnp
+    from tcat_kinetics import integrate as _int
+    from tcat_fit.joint import at_observed
+
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    theta = jnp.asarray(np.asarray(theta, dtype=float))
+    _, _, _, _, iscale = model.slices()
+    scale = 10.0 ** theta[iscale]
+    out = []
+    for i, run in enumerate(model.runs):
+        k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+        pred = at_observed(run, scale * production(k, jnp.asarray(run.y), run.dt, clean, "CO2"))
+        out.append(np.asarray(pred - jnp.asarray(run.observed)))
+    return out
+
+
+def joint_evidence(mech, runs: list, report: dict, settings: dict) -> JointEvidence:
+    """Recompute the joint parent at its recorded optimum and hold it to the report."""
+    from tcat_kinetics.thermo_model import build_from_spec
+
+    model = build_from_spec(mech, runs)
+    if list(model.names) != list(report.get("parameters", [])):
+        raise EvidenceMismatch(
+            f"the joint report's parameters {report.get('parameters')} are not the model this "
+            f"toolchain builds for {mech.spec_id}: {list(model.names)}")
+    theta = np.asarray(report["theta"], dtype=float)
+    residuals = joint_residuals(model, theta)
+    recomputed = [float(r @ r) for r in residuals]
+    want = float(report["rss"])
+    if not np.isclose(sum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
+        raise EvidenceMismatch(
+            f"the joint parent's residual at its recorded optimum recomputes to {sum(recomputed):.10g} "
+            f"against the reported {want:.10g}; this toolchain does not reproduce the fit it is "
+            "asked to reduce against. Refit the parent under the installed tools and reduce against that.")
+    n_eff = [_threshold.effective_n([r]) for r in residuals]
+    return JointEvidence(mech=mech, runs=runs, settings=settings, model=model, theta=theta,
+                         rss_reported=[want], rss_recomputed=recomputed, n_eff=n_eff)
+
+
+def joint_report(result, model) -> dict:
+    """A joint FitResult as the report the proposer reads on the next rung."""
+    return {"parameters": list(model.names), "theta": [float(v) for v in result.theta],
+            "rss": float(result.rss), "geometry": dict(result.geometry or {}),
+            "jacobian_source": result.jacobian_source,
+            "per_run_r_squared": [float(v) for v in result.per_run_r2]}
+
+
+def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: float = LEVEL,
+                          multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
+    """Refit the child JOINTLY, warm from the parent's joint optimum, and gate it.
+
+    The joint fitter carries its guards (audit, covariance) on every call, so
+    there is no separate guarded refit: the scoring fit IS the winner's fit.
+    """
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint as _joint
+
+    child = mech_mod.from_document(rewrite.document)
+    scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
+    scored.n_eff_total = float(sum(evidence.n_eff))
+    try:
+        child_model = build_from_spec(child, evidence.runs)
+        scored.n_removed = int(evidence.model.n_params - child_model.n_params)
+        scored.dof = max(scored.n_eff_total - evidence.n_parameters, 1.0)
+        scored.threshold = _threshold.f_form_threshold(
+            scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
+        x0 = _joint.warm_start_from_parent(child_model, evidence.model, evidence.theta)
+        scored.warm_start = [dict(zip(child_model.names, map(float, x0)))]
+        result = _joint.fit_joint(child_model, x0, n_multistart=multistart,
+                                  max_nfev=min(int(evidence.settings.get("max_nfev", 600)), SCORE_MAX_NFEV),
+                                  seed_label=f"{child.spec_id}:reduce")
+    except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
+        scored.verdict = "refit-failed"
+        scored.message = f"{type(exc).__name__}: {exc}"
+        if log:
+            log(f"  {rewrite.move}{rewrite.steps}: joint refit failed: {scored.message}")
+        return scored
+    scored.results = [result]
+    scored.log10_scale = float(result.theta[-1])
+    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    if not np.isfinite(result.rss) or not result.converged and scored.ratio > 1.0:
+        scored.verdict = "refit-inadmissible"
+        scored.message = f"the joint refit did not converge ({result.message})"
+    elif scored.ratio <= scored.threshold:
+        scored.verdict = "accepted"
+    else:
+        scored.verdict = "rejected"
+    if log:
+        log(f"  {rewrite.move}{rewrite.steps}: joint ratio {scored.ratio:.4f} vs threshold "
+            f"{scored.threshold:.4f} -> {scored.verdict} (child {child_model.n_params} parameters)")
+    return scored
+
+
+def evidence_from_joint_result(child, runs: list, result, settings: dict) -> JointEvidence:
+    """A rung's joint refit as the evidence for the NEXT rung."""
+    from tcat_kinetics.thermo_model import build_from_spec
+
+    model = build_from_spec(child, runs)
+    residuals = joint_residuals(model, result.theta)
+    rss = [float(r @ r) for r in residuals]
+    return JointEvidence(mech=child, runs=runs, settings=settings, model=model,
+                         theta=np.asarray(result.theta, dtype=float), rss_reported=[float(result.rss)],
+                         rss_recomputed=rss, n_eff=[_threshold.effective_n([r]) for r in residuals])
+
+
 def direction_scan(evidence: ParentEvidence, loadings: dict[str, float]) -> dict:
     """RSS ratio at +/-1 and +/-2 decades along a flat direction, per run.
 
@@ -383,7 +537,20 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "eliminated": dict(rw.eliminated),
         "rate_law": dict(rw.rate_law),
     }
-    if scored.results:
+    if scored.results and hasattr(scored.results[0], "theta"):
+        r = scored.results[0]
+        row["child_fit"] = {
+            "kind": "joint",
+            "parameters": list(r.names),
+            "theta": [float(v) for v in r.theta],
+            "stderr": [float(v) for v in r.stderr()],
+            "per_run_r_squared": [float(v) for v in r.per_run_r2],
+            "jacobian_source": r.jacobian_source,
+            "beyond_linearization": [bool(b) for b in r.beyond_linearization],
+            "geometry": r.geometry,
+            "converged": bool(r.converged),
+        }
+    elif scored.results:
         row["child_fit"] = {
             "log10_scale": scored.log10_scale,
             "runs": [{
