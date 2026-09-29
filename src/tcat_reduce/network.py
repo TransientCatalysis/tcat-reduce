@@ -228,6 +228,78 @@ def record_lineage(child: dict, renamed: dict, added: dict) -> None:
     child.setdefault("extensions", {})["parameter_lineage"] = lineage
 
 
+def _lineage_linear(rule: dict) -> dict[str, float] | None:
+    """One lineage rule as log10 coefficients on the parent's constants."""
+    kind, of = rule.get("kind"), list(rule.get("of", []))
+    out: dict[str, float] = {}
+    if kind == "same" and len(of) == 1:
+        out[of[0]] = 1.0
+    elif kind == "ratio" and len(of) == 2:
+        out[of[0]] = 1.0
+        out[of[1]] = out.get(of[1], 0.0) - 1.0
+    elif kind == "product":
+        for name in of:
+            out[name] = out.get(name, 0.0) + 1.0
+        for name in rule.get("over", []):
+            out[name] = out.get(name, 0.0) - 1.0
+    else:
+        return None
+    return {n: c for n, c in out.items() if c != 0.0}
+
+
+def _linear_lineage(combination: dict[str, float]) -> dict | None:
+    """Back to the rule vocabulary `tcat-fit` reads; integer coefficients only."""
+    if any(float(c) != int(c) for c in combination.values()):
+        return None
+    of = [n for n, c in combination.items() for _ in range(int(c)) if c > 0]
+    over = [n for n, c in combination.items() for _ in range(int(-c)) if c < 0]
+    if len(of) == 1 and not over:
+        return {"kind": "same", "of": of}
+    return {"kind": "product", "of": of, "over": over}
+
+
+def compose_lineage(documents: list[dict]) -> dict[str, dict]:
+    """The lineage of the LAST document relative to the FIRST one's parent.
+
+    Each rewrite records its child's constants against its IMMEDIATE parent;
+    a ladder of several rungs mints a child whose `derived_from` is the tool's
+    input, and `tcat-fit` seeds it from a fit of THAT specification. Found
+    2026-09-29: after vanish(O*) then vanish(*), the minted lineage called k_3
+    the same as the parent's k_3, where it is k_3 / k4^2 of the input -- the
+    anchored refit started eleven decades off and every start was
+    inadmissible. The composition is exact: every rule is log-linear.
+    """
+    total: dict[str, dict[str, float]] | None = None
+    for doc in documents:
+        lineage = (doc.get("extensions") or {}).get("parameter_lineage") or {}
+        step: dict[str, dict[str, float]] = {}
+        for name, rule in lineage.items():
+            linear = _lineage_linear(rule)
+            if linear is not None:
+                step[name] = linear
+        if total is None:
+            total = step
+            continue
+        composed = {}
+        for name, combination in step.items():
+            out: dict[str, float] = {}
+            ok = True
+            for inner, c in combination.items():
+                if inner not in total:
+                    ok = False
+                    break
+                for original, d in total[inner].items():
+                    out[original] = out.get(original, 0.0) + c * d
+            if ok:
+                composed[name] = {n: v for n, v in out.items() if abs(v) > 1e-12}
+        total = composed
+    out = {}
+    for name, combination in (total or {}).items():
+        rule = _linear_lineage(combination)
+        if rule is not None:
+            out[name] = rule
+    return out
+
 def _require_plain_reversible(step: dict, number: int, move: str) -> None:
     if not step.get("reversible"):
         raise ValueError(

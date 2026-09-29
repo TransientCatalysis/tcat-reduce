@@ -562,3 +562,23 @@ def test_a_joint_document_offers_no_species_limit():
     if not thermo.exists():
         pytest.skip("thermo example not generated")
     assert network.vanishable_species(json.loads(thermo.read_text("utf-8"))) == []
+
+
+def test_lineage_composes_across_rungs_to_the_input_specification():
+    """merge(4,5) -> vanish(O*) -> vanish(*): the minted child must say what each
+    constant is in terms of the INPUT's constants, which is what tcat-fit seeds from."""
+    parent = network.make_irreversible(network.make_irreversible(_parent(), 4).document, 5).document
+    a = network.apply(parent, "merge", (4, 5))
+    b = network.apply(a.document, "vanish", ("O*",))
+    c = network.apply(b.document, "vanish", ("*",))
+    lineage = network.compose_lineage([a.document, b.document, c.document])
+    assert lineage["k_3"] == {"kind": "product", "of": ["k_3"], "over": ["k4", "k4"]}
+    assert lineage["k2"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
+    assert lineage["k_1"] == {"kind": "same", "of": ["k_1"]}
+    # and it agrees with chaining the rewrites' own warm starts
+    par = {"k1": 6.71, "k_1": 0.98, "k2": 5.39, "k_2": 1.07, "k3": 3.89, "k_3": 10.02,
+           "k4": 5.44, "k5": 12.96}
+    chained = c.warm_start(b.warm_start(a.warm_start(par)))
+    for name, rule in lineage.items():
+        value = sum(par[n] for n in rule["of"]) - sum(par[n] for n in rule.get("over", []))
+        assert value == pytest.approx(chained[name])

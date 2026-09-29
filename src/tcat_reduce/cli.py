@@ -312,6 +312,12 @@ def _reduce(ctx: RunContext) -> None:
     final = rungs[-1]
     child_document = dict(final["child_document"])
     child_document["derived_from"] = f"art://{ctx.inputs[0]}"
+    # The lineage the anchored refit reads must be relative to the INPUT
+    # specification, which is what `derived_from` names -- not to the last
+    # rung's parent (network.compose_lineage).
+    child_document["extensions"] = dict(child_document.get("extensions") or {})
+    child_document["extensions"]["parameter_lineage"] = network.compose_lineage(
+        [r["child_document"] for r in rungs])
     child_document["derivation"] = (
         "; then ".join(r["candidates"][_chosen_index(r)]["derivation"] for r in rungs)
         if len(rungs) > 1 else final["candidates"][_chosen_index(final)]["derivation"])
