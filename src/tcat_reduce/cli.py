@@ -144,6 +144,14 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
                 "the joint parent fit's Jacobian is unverifiable (jacobian_source 'none'), so its "
                 "flat directions are not evidence; refit the parent anchored on a per-temperature "
                 "fit of a nested mechanism.")
+        # A joint report minted since 2026-09-29 carries the integrator's
+        # certificate; one that does not predates it and is taken as it was.
+        worst = report.get("newton_residual_max")
+        if worst is not None and (not np.isfinite(worst) or worst > NEWTON_ADMISSIBLE):
+            raise ToolError(
+                f"the joint parent fit's trajectory is not a solution of the equations "
+                f"(certificate {worst} against {NEWTON_ADMISSIBLE:g}); a limit of a "
+                "non-solution is not a mechanism. Refit the parent first.")
         return record, report, None
     for entry in report["runs"]:
         worst = entry.get("newton_residual_max")
@@ -227,9 +235,24 @@ def _reduce(ctx: RunContext) -> None:
             stop_reason = "no candidate of the last accepted rung could be refitted"
             break
         best = min(scorable, key=lambda s: s.ratio)
+        if joint:
+            # Same rule as below, on the joint path: the scoring fits are
+            # residual-only since 2026-09-29 (handoff section 3), so the
+            # winner's geometry and intervals come from its guarded refit.
+            try:
+                best = score.refit_with_guards_joint(best, evidence)
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted jointly with "
+                        f"guards: ratio {best.ratio:.4f} -> {best.verdict}")
+            except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
+                best.verdict = "refit-inadmissible"
+                best.message = (f"the guarded joint refit of the winner failed: "
+                                f"{type(exc).__name__}: {str(exc)[:400]}")
+                best.results = []
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps}: guarded joint refit "
+                        f"failed -> {best.verdict}: {best.message[:200]}")
         if not joint:
             # The winner's intervals and geometry come from a GUARDED refit; the
-            # scoring fits carry none, by design. (The joint fitter guards every call.)
+            # scoring fits carry none, by design.
             # A guarded refit that cannot certify its trajectory (fragile 47: the
             # fitter REFUSES an inadmissible multistart) is a verdict on the
             # candidate, recorded and minted, never a crash -- measured 2026-09-28
@@ -339,10 +362,11 @@ REDUCE = Tool(
     name="tcat-reduce",
     prefix="red",
     help="Reduce a mechanism to the parameters its data can support; emits a model-spec.",
-    epilog=("The child is a LIMIT of the parent -- a step quasi-equilibrated, made\n"
-            "irreversible, or merged through a quasi-steady intermediate -- chosen from\n"
-            "the fit's flat directions, refitted warm, and gated by the F-form\n"
-            "likelihood ratio at the effective sample size."),
+    epilog=("The child is a LIMIT of the parent -- a step quasi-equilibrated, an\n"
+            "intermediate quasi-steady (merged, lumped, or Briggs-Haldane) -- chosen\n"
+            "from the fit's flat directions, refitted warm, and gated by the F-form\n"
+            "likelihood ratio at the effective sample size. Nothing is made\n"
+            "irreversible: that limit breaks the cycle constraint (fragile 51)."),
     run=_reduce,
     min_inputs=2,
     max_inputs=2,

@@ -317,6 +317,18 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
                   f"K{i} = k{i}/k_{i}; the step's net rate is the multiplier that keeps "
                   "the relation satisfied"),
     }
+    # A merged (Briggs-Haldane) or lumped step carries a `rate_law`: one
+    # denominator over both directions, or a site exponent. Equilibrating it is
+    # a VALID limit (PI, 2026-09-29: merging already gave up the elementary
+    # steps, and the one denominator divides both directions, so K Pf = Pr
+    # holds whatever Q is) -- and the rate law then describes nothing. Until
+    # this fix the block stayed and the parser packed its Q as a free constant
+    # that no row read: a dead parameter, counted against the F-gate and
+    # fitted to noise (notebook 5, joint rung 3). The block goes, and its
+    # constants with it: three parameters -> one K.
+    rate_law = child["mechanism"]["steps"][i - 1].pop("rate_law", None) or {}
+    dead_q = [t["constant"] for t in (rate_law.get("denominator") or {}).get("terms", [])
+              if not t.get("derived")]
     declared = _declared(document)
     fwd, rev = declared.get(f"k{i}", {}), declared.get(f"k_{i}", {})
     # K's box is the PROJECTION of the parent's: no new prior enters with the
@@ -336,7 +348,7 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     for p in document.get("free_parameters", []):
         if p["name"] == f"k{i}":
             params.append(entry)
-        elif p["name"] == f"k_{i}":
+        elif p["name"] == f"k_{i}" or p["name"] in dead_q:
             continue
         else:
             params.append(copy.deepcopy(p))
@@ -344,19 +356,26 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
         params.append(entry)
     child["free_parameters"] = params
     if is_joint(document):
-        child["free_parameters"] = joint_free_parameters(
-            document, lambda n: None if n in (f"k{i}", f"k_{i}") else n)
+        # The Q's (dH_Q, dS_Q) pair goes with it: `joint_free_parameters` keeps
+        # every entry it does not recognise, so the pair is dropped by name.
+        child["free_parameters"] = [
+            p for p in joint_free_parameters(
+                document, lambda n: None if n in (f"k{i}", f"k_{i}") else n)
+            if not any(p["name"] in (f"dH_{q}", f"dS_{q}") for q in dead_q)]
     child["spec_id"] = f"{document['spec_id']}-qe{i}"
     child["name"] = f"{document.get('name', document['spec_id'])}; step {i} quasi-equilibrated"
     child_mech = mech_mod.from_document(child)
-    renamed = {n: n for n in parent.constant_names if n not in (f"k{i}", f"k_{i}")}
+    removed = (f"k{i}", f"k_{i}", *dead_q)
+    renamed = {n: n for n in parent.constant_names if n not in removed}
     record_lineage(child, renamed, {f"K{i}": {"kind": "ratio", "of": [f"k{i}", f"k_{i}"]}})
     relations, eliminated, rate_law = symbolic_reduction(child)
     derivation = (f"quasi-equilibrium limit of step {i} ({step.get('name', step['equation'])}): "
-                  f"k{i}, k_{i} -> inf at fixed K{i} = k{i}/k_{i}; "
-                  f"{parent.n_constants} -> {child_mech.n_constants} free constants")
+                  f"k{i}, k_{i} -> inf at fixed K{i} = k{i}/k_{i}"
+                  + (f"; the rate law's {dead_q} describe nothing once the step is a relation "
+                     "and are removed" if dead_q else "")
+                  + f"; {parent.n_constants} -> {child_mech.n_constants} free constants")
     return Rewrite(move="equilibrate", steps=(i,), document=child, derivation=derivation,
-                   removed=(f"k{i}", f"k_{i}"), added=(f"K{i}",), renamed=renamed,
+                   removed=removed, added=(f"K{i}",), renamed=renamed,
                    relations=relations, eliminated=eliminated, rate_law=rate_law)
 
 

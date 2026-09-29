@@ -46,6 +46,12 @@ LEVEL = 0.95
 #: the child already reproduces the parent's residual in the limit, so the
 #: refit is a local polish; the parent's own budget (300-600) is for cold starts.
 SCORE_MAX_NFEV = 150
+#: The joint scoring budget. A joint candidate starts at the embedding point
+#: by lineage (`joint.warm_start_from_parent`) and a joint residual is three
+#: integrations; measured 5-7 min per candidate WITH the guards at 150. The
+#: PI's instruction (2026-09-28): residual only, ~50 evaluations; the winner is
+#: refitted with the guards on (`refit_with_guards_joint`).
+SCORE_MAX_NFEV_JOINT = 50
 #: Candidates are refitted in separate processes -- JAX on CPU leaves most cores
 #: idle on these small solves, and the candidates are independent.
 SCORE_WORKERS = 4
@@ -275,12 +281,38 @@ def joint_report(result, model) -> dict:
             "per_run_r_squared": [float(v) for v in result.per_run_r2]}
 
 
+def joint_verdict(rss: float, certificate, ratio: float, threshold: float) -> tuple[str, str]:
+    """The gate on a joint refit, in one place so a test can read it.
+
+    Certificate first (an unconverged trajectory is not evidence, fragile 47),
+    then the F-form ratio. The optimiser's own `converged` flag is NOT a gate,
+    exactly as on the per-temperature path: a budget-capped fit at an
+    admissible trajectory is a fit, and until 2026-09-29 this rule read
+    `not converged and ratio > 1`, which Python parses as `A or (B and C)` and
+    let an unconverged child through whenever its ratio was below one."""
+    if not np.isfinite(rss):
+        return "refit-inadmissible", "the joint refit's residual is not finite"
+    if certificate is None or not np.isfinite(certificate) or certificate > NEWTON_ADMISSIBLE:
+        return ("refit-inadmissible",
+                f"the joint refit's trajectory is not a solution of the equations "
+                f"(certificate {certificate} against {NEWTON_ADMISSIBLE:g})")
+    if ratio <= threshold:
+        return "accepted", ""
+    return "rejected", ""
+
+
 def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: float = LEVEL,
                           multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
     """Refit the child JOINTLY, warm from the parent's joint optimum, and gate it.
 
-    The joint fitter carries its guards (audit, covariance) on every call, so
-    there is no separate guarded refit: the scoring fit IS the winner's fit.
+    Residual only (`guards=False`), like the per-temperature scorer: the
+    winner is refitted with the guards on by `refit_with_guards_joint`. The
+    gate is the same as the per-temperature one -- the integrator's certificate
+    first (an unconverged trajectory is not evidence, fragile 47), then the
+    F-form threshold. Until 2026-09-29 the joint path checked no certificate,
+    and its verdict line read `not converged and ratio > 1`, which Python
+    parses as `A or (B and C)`: an unconverged child with a ratio below one
+    went on to the gate and could be accepted.
     """
     from tcat_kinetics.thermo_model import build_from_spec
     from tcat_fit import joint as _joint
@@ -297,8 +329,9 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
         x0 = _joint.warm_start_from_parent(child_model, evidence.model, evidence.theta)
         scored.warm_start = [dict(zip(child_model.names, map(float, x0)))]
         result = _joint.fit_joint(child_model, x0, n_multistart=multistart,
-                                  max_nfev=min(int(evidence.settings.get("max_nfev", 600)), SCORE_MAX_NFEV),
-                                  seed_label=f"{child.spec_id}:reduce")
+                                  max_nfev=min(int(evidence.settings.get("max_nfev", 600)),
+                                               SCORE_MAX_NFEV_JOINT),
+                                  seed_label=f"{child.spec_id}:reduce", guards=False)
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         scored.verdict = "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -309,16 +342,35 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
     scored.log10_scale = float(result.theta[-1])
     scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
     scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
-    if not np.isfinite(result.rss) or not result.converged and scored.ratio > 1.0:
-        scored.verdict = "refit-inadmissible"
-        scored.message = f"the joint refit did not converge ({result.message})"
-    elif scored.ratio <= scored.threshold:
-        scored.verdict = "accepted"
-    else:
-        scored.verdict = "rejected"
+    scored.verdict, scored.message = joint_verdict(
+        result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
+    if scored.message:
+        scored.message += f"; {result.message}"
     if log:
         log(f"  {rewrite.move}{rewrite.steps}: joint ratio {scored.ratio:.4f} vs threshold "
             f"{scored.threshold:.4f} -> {scored.verdict} (child {child_model.n_params} parameters)")
+    return scored
+
+
+def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
+                            multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
+    """The joint winner's guarded refit, from its own scored optimum: the
+    geometry the next rung's proposer reads and the report's intervals."""
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint as _joint
+
+    child = mech_mod.from_document(scored.rewrite.document)
+    child_model = build_from_spec(child, evidence.runs)
+    result = _joint.fit_joint(child_model, np.asarray(scored.results[0].theta, dtype=float),
+                              n_multistart=multistart,
+                              max_nfev=int(evidence.settings.get("max_nfev", 600)),
+                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
+    scored.results = [result]
+    scored.log10_scale = float(result.theta[-1])
+    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.verdict, scored.message = joint_verdict(
+        result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
     return scored
 
 

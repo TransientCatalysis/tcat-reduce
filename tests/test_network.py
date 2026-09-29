@@ -457,3 +457,43 @@ def test_a_joint_flat_direction_is_read_into_the_step_and_adsorbate_vocabulary()
     assert [c.key for c in found] == [("equilibrate", (3,))]
     found, extra = propose.proposals_for_loadings(_thermo(), {"dH_CO2*": 0.7, "dS_CO2*": 0.7}, {})
     assert [c.key for c in found] == [("qss", (4, 5))] and found[0].proposed_from["species"] == "CO2*"
+
+
+def test_equilibrating_a_briggs_haldane_step_removes_its_dead_denominator_constant():
+    """A merged step's one denominator divides both directions, so `K Pf = Pr`
+    holds whatever Q is: equilibrating it is a valid limit (PI, 2026-09-29) and
+    the rate law then describes nothing. Until this test the block stayed and
+    the parser packed Q as a free constant no row read -- a dead parameter
+    counted against the F-gate (notebook 5, joint rung 3)."""
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_reduce import qss
+
+    doc = qss.qss_lump(_rung_irr5(), "CO2*").document
+    doc["mechanism"]["steps"][3]["reversible"] = True          # the reversible Briggs-Haldane form
+    doc["free_parameters"].append({"name": "k_4", "bounds": [-8, 13]})
+    rw = network.equilibrate(doc, 4)
+    step = rw.document["mechanism"]["steps"][3]
+    assert step["constraint"]["kind"] == "equilibrated" and "rate_law" not in step
+    names = [p["name"] for p in rw.document["free_parameters"]]
+    assert "Q4a" not in names and "K4" in names and "k4" not in names and "k_4" not in names
+    assert set(rw.removed) == {"k4", "k_4", "Q4a"} and rw.added == ("K4",)
+    child = mech_mod.from_document(rw.document)
+    assert child.constant_names == tuple(names)
+    assert child.n_constants == len(names) and "Q4a" not in child.constant_names
+    assert "Q4a" in rw.derivation
+
+
+def test_the_joint_verdict_gates_on_the_certificate_before_the_ratio():
+    """The rule, readable: no certificate or an inadmissible one refuses whatever
+    the ratio; an admissible one is judged by the F-form ratio alone. Until
+    2026-09-29 the inline rule read `not converged and ratio > 1`, which let an
+    unconverged child through whenever its ratio was below one."""
+    from tcat_reduce.score import joint_verdict
+
+    assert joint_verdict(float("nan"), 1e-12, 0.5, 1.01)[0] == "refit-inadmissible"
+    assert joint_verdict(1.0, None, 0.5, 1.01)[0] == "refit-inadmissible"
+    assert joint_verdict(1.0, 1e-3, 0.5, 1.01)[0] == "refit-inadmissible"
+    assert joint_verdict(1.0, float("inf"), 0.5, 1.01)[0] == "refit-inadmissible"
+    assert joint_verdict(1.0, 1e-12, 0.5, 1.01) == ("accepted", "")
+    assert joint_verdict(1.0, 1e-12, 1.005, 1.01) == ("accepted", "")
+    assert joint_verdict(1.0, 1e-12, 1.5, 1.01) == ("rejected", "")
