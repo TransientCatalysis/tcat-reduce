@@ -53,8 +53,17 @@ def _model(doc, runs):
     return build_from_spec(mech_mod.from_document(doc), runs)
 
 
+_BASE = {}
+
+
 def _theta(model):
-    return np.array([VALUES[n] for n in model.names])
+    """Any model's parameters at the ONE synthetic parent point: by name for the
+    unreduced model, and for a landscape child the parent point carried into
+    structure coordinates and decomposed (its embedding point)."""
+    if model.inner is None and "log10A_k1" in model.names:
+        return np.array([VALUES[n] for n in model.names])
+    parent = _model(_doc(), model.runs)
+    return model.from_structure(parent.to_structure(np.array([VALUES[n] for n in parent.names])))
 
 
 def _production(model, theta):
@@ -80,25 +89,36 @@ def _chain(runs, species=("CO2*", "*", "O*")):
     return steps
 
 
-def test_a_joint_vanish_holds_its_pair_and_removes_two_free_parameters():
+def test_a_joint_vanish_removes_a_pair_and_holds_nothing():
     runs = _runs(41)
     (x, _doc0, before, rw), = _chain(runs, ("CO2*",))
     child = _model(rw.document, runs)
-    assert rw.document["mechanism"]["quasi_steady"][0]["gauge"] == {"dH_CO2*": -20.0, "dS_CO2*": -100.0}
-    assert child.held == {"dH_CO2*": -20.0, "dS_CO2*": -100.0}
+    assert child.held == {} and "gauge" not in rw.document["mechanism"]["quasi_steady"][0]
     assert before.n_free - child.n_free == 2 and rw.n_removed == 2
+    assert rw.removed == ("dH_CO2*", "dS_CO2*")
+    assert "dH_CO2*" not in child.names and "H_TS5" in child.names
     # the least-crowded reference: CO2* -> CO2 + *, not CO2* + * -> CO* + O*
     assert rw.document["mechanism"]["quasi_steady"][0]["reference"] == {"step": 5, "direction": "forward"}
 
 
-def test_the_vacancy_gauge_is_the_reference_terms_prefactor_and_barrier():
+def test_the_saturated_surface_reads_every_surface_energy_against_the_most_abundant_adsorbate():
     runs = _runs(41)
     steps = _chain(runs, ("CO2*", "*"))
-    gauge = steps[1][3].document["mechanism"]["quasi_steady"][1]["gauge"]
-    assert gauge == {"log10A_k1": 7.0, "Ea_k1": 5.0}
+    entry = steps[1][3].document["mechanism"]["quasi_steady"][1]
+    assert entry["reference_adsorbate"] == "CO*"               # the most strongly bound
+    child = _model(steps[1][3].document, runs)
+    assert "dH_O2*-CO*" in child.names and "dH_CO*" not in child.names
 
 
-def test_the_childs_constants_do_not_move_along_its_limit_and_the_parents_do():
+def test_on_the_landscape_each_later_limit_is_a_single_coordinate():
+    runs = _runs(41)
+    steps = _chain(runs, ("CO2*", "*", "O*"))
+    _x, doc, _before, _rw = steps[2]
+    dh, ds = network.joint_limit_directions(doc, "O*")
+    assert dh == {"dH_O*-CO*": 1.0}
+
+
+def test_the_child_at_its_embedding_point_is_the_parent_pushed_any_distance_along_the_limit():
     runs = _runs(41)
     for x, doc, before, rw in _chain(runs):
         child = _model(rw.document, runs)
@@ -109,18 +129,10 @@ def test_the_childs_constants_do_not_move_along_its_limit_and_the_parents_do():
             step[before.names.index(n)] = v
         T = runs[0].temperature_K
         k_child = np.asarray(child.log10_constants(jnp.asarray(_theta(child)), T, child.gas_terms[0]))
-        k_parent_0 = np.asarray(before.log10_constants(jnp.asarray(base), T, before.gas_terms[0]))
-        k_parent_t = np.asarray(before.log10_constants(jnp.asarray(base + 30.0 * step), T, before.gas_terms[0]))
-        assert not np.allclose(k_parent_0, k_parent_t)
-        # the child's constants, recomputed from the MOVED parent, are unchanged
-        moved = dict(zip(before.names, base + 30.0 * step))
-        moved.update(child.held)          # the gauge stays where the child holds it
-        rw2 = network.apply(doc, "vanish", (x,), parent_values=dict(zip(before.names, base + 30.0 * step)))
-        child_moved = _model(rw2.document, runs)
-        k_moved = np.asarray(child_moved.log10_constants(
-            jnp.asarray(np.array([dict(zip(before.names, base + 30.0 * step))[n] for n in child_moved.names])),
-            T, child_moved.gas_terms[0]))
-        assert np.allclose(k_moved, k_child, atol=1e-9), x
+        for t in (0.0, 50.0):
+            k_pushed = np.asarray(child.qss_transform @ child.inner.log10_constants(
+                jnp.asarray(before.to_structure(base + t * step)), T, child.gas_terms[0]))
+            assert np.allclose(k_child, k_pushed, atol=1e-9), (x, t)
 
 
 @pytest.mark.parametrize("which", [0, 1, 2], ids=["CO2*", "vacancy", "O*"])
@@ -143,21 +155,23 @@ def test_the_joint_parent_converges_onto_the_joint_child_along_the_enthalpy_dire
     assert gaps[1] < gaps[0] / 20 and gaps[2] < gaps[1] / 20, gaps
 
 
-def test_the_readout_measures_what_the_limits_leave_and_nothing_they_move():
+def test_the_readout_reports_only_what_the_reduced_model_defines_and_equals_the_parent_there():
     runs = _runs(41)
     steps = _chain(runs)
     child = _model(steps[-1][3].document, runs)
-    theta = _theta(child)
-    rows = {r["quantity"]: r for r in readout.readout(child, theta, np.eye(len(theta)))}
-    # the vanished adsorbates' own thermochemistry is the gauge: not measured
-    for name in ("dH_O*", "dS_O*", "dH_CO2*", "dS_CO2*"):
-        assert rows[name]["status"] == "not measured", name
-    # on a saturated surface every adsorption enthalpy moves with the limit ...
-    assert "*" in rows["dH_CO*"]["moves_with"] and rows["dH_CO*"]["status"] != "measured"
-    # ... and what competitive adsorption measures does not
-    assert rows["dH_CO* - dH_O2*"]["status"] == "measured"
-    assert rows["dS_CO* - dS_O2*"]["status"] == "measured"
-    # the desorption barrier of CO (TS relative to CO*) survives every limit
-    desorption = next(r for q, r in rows.items() if q.startswith("reverse barrier(S1"))
-    assert desorption["status"] == "measured"
-    assert desorption["half_width_95"] == pytest.approx(1.96 * np.sqrt(2.0))   # Ea_k1 - dH_CO*, unit cov
+    rows = {r["quantity"]: r for r in readout.readout(child, _theta(child), np.eye(child.n_params))}
+    parent = _model(_doc(), runs)
+    prow = {r["quantity"]: r["value"] for r in readout.readout(parent, _theta(parent), np.eye(parent.n_params))}
+    # the CO desorption barrier survives every limit; on the saturated surface it IS H_TS1
+    desorption = rows["reverse barrier (S1 CO adsorption)"]
+    assert desorption["is_parameter"] and desorption["value"] == pytest.approx(prow["reverse barrier (S1 CO adsorption)"])
+    # competitive adsorption survives; an absolute adsorption enthalpy does not
+    assert rows["dH_CO* - dH_O2*"]["value"] == pytest.approx(prow["dH_CO* - dH_O2*"])
+    assert "dH_CO*" not in rows and "dH_O*" not in rows
+    # a barrier measured from the vanished O* is not a quantity of the reduced model
+    assert "forward barrier (S4 surface reaction)" not in rows
+    # the lumped step that exchanges CO and O2 on the saturated surface (S1 - S2)
+    assert {1: 1, 2: -1} in readout.lumped_steps(child)
+    for q, r in rows.items():
+        if q in prow:
+            assert r["value"] == pytest.approx(prow[q], abs=1e-9), q

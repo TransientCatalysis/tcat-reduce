@@ -565,7 +565,7 @@ def test_a_joint_document_offers_every_species_limit_and_refuses_one_without_the
     names = [x for x, _ in network.vanishable_species(doc)]
     assert set(names) == {"*", "CO*", "O2*", "O*", "CO2*"}
     with pytest.raises(ValueError, match="parent_values"):
-        network.apply(doc, "vanish", ("O*",))
+        network.apply(doc, "vanish", ("*",))       # the reference adsorbate comes from the fit
 
 
 def test_lineage_composes_across_rungs_to_the_input_specification():

@@ -1,248 +1,195 @@
-"""From a reduced JOINT fit back to elementary thermochemistry.
+"""A reduced JOINT fit, read as an energy landscape.
 
-WHAT A SPECIES LIMIT MEANS, ELEMENTARILY. `vanish(X)` is the limit G_X -> +inf
-with every transition state and every other species held fixed (for the vacancy,
-the bare site's free energy: the saturated surface). A rate term's barrier is
-measured from its reactants, so a term carrying theta_X^p speeds up as
-exp(p dG_X / RT) while theta_X falls as exp(-dG_X / RT): the product is finite,
-and every constant of the child is a difference of transition-state and species
-energies in which G_X cancels. The same statement in the language of Campbell's
-degree of thermodynamic rate control (Stegelmann, Andreasen & Campbell, JACS
-2009): the observable does not respond to G_X, so X's degree of thermodynamic
-rate control is zero -- which is what "the data is blind along this direction"
-says, species by species. The energetic-span view (Kozuch & Shaik, Acc. Chem.
-Res. 2011) is the steady-state special case: the rate depends on transition
-states and on the intermediates that determine it, and a vanished species is not
-one of those.
+A species limit takes a coverage to zero because the species' depletion outruns
+its generation. In a thermodynamically consistent model that means the species
+sits high relative to the transition states around it -- lowering its barriers
+alone would speed its regeneration through the same steps just as much -- and the
+reduced model never needs its energy, exactly as a Briggs-Haldane rate law never
+needs its intermediate's. So the reduced model is written on the landscape
+(`tcat_kinetics.thermo_model._build_quasi_steady`): one (enthalpy, prefactor)
+pair per transition state, one (dH, dS) pair per adsorbate that remains, and on a
+saturated surface every surface energy read against the most abundant surface
+intermediate.
 
-SO THE MAPPING BACK IS LINEAR AND EXACT. Each removed species contributes two
-directions in the joint parameter space (`network.joint_limit_directions`: its
-enthalpy and its entropy moving with every transition state fixed). An elementary
-quantity -- any parameter, a reverse barrier, a reaction enthalpy, a difference of
-adsorption enthalpies -- is a linear functional c on theta:
+Every quantity a chemist reads off an energy diagram is then a linear function of
+those parameters, with an interval from the fit's covariance, whenever it involves
+only states that still exist:
 
-  * c annihilates every removed direction  ->  MEASURED: gauge-independent, with
-    the interval c' Sigma c from the fit;
-  * c has an enthalpy component along one  ->  it runs to +/- infinity with the
-    limit, and the data BOUND it: the parent (the child with X restored) is
-    scanned along X's direction until its residual crosses the F-form threshold,
-    and the quantity is at least (or at most) its value there;
-  * only an entropy component              ->  not measured at all.
+  * a step's forward barrier, when no reactant has vanished;
+  * its reverse barrier -- a desorption barrier for an adsorption step -- when no
+    product has;
+  * its reaction enthalpy and entropy, when neither side has;
+  * the reaction enthalpy and entropy of every LUMPED step: a combination of
+    steps in which every vanished species (the free site included, once it has
+    vanished) cancels, the Briggs-Haldane lump being the simplest;
+  * differences of adsorption enthalpies and entropies.
 
-The held gauge values are one representative of the limit and are reported as
-such; nothing here reads them as measurements.
+A quantity that needs a vanished species' energy is not a quantity of the reduced
+model, and it is simply not reported: the data said the species is too unstable
+(too quickly depleted) to matter, and nothing more.
+
+For context: Campbell's degree of thermodynamic rate control is zero for such a
+species (Stegelmann, Andreasen & Campbell, JACS 2009), and in the energetic-span
+picture (Kozuch & Shaik, Acc. Chem. Res. 2011) the rate depends on transition
+states and the intermediates that determine it -- the coordinates here.
 """
 
 from __future__ import annotations
 
-import copy
-
 import numpy as np
+import sympy as sp
 
-from tcat_kinetics import mechanism as mech_mod
-
-from . import network
-
-#: A coefficient below this along a removed direction counts as zero. The
-#: directions are integer combinations of kJ/mol and J/(mol K) units, so a true
-#: zero is exact and anything else is at least O(1e-3).
+#: A coefficient below this along a removed direction counts as zero: the
+#: directions are small-integer combinations, so a true zero is exact.
 INVARIANCE_TOL = 1e-9
 
-#: The bound scan, in kJ/mol along the limit's enthalpy direction. Starts where
-#: the parent is already in the limit and walks back toward finite dG_X.
-SCAN_START_KJ = 40.0
-SCAN_STEP_KJ = 10.0
-SCAN_MIN_KJ = -300.0
-BISECTIONS = 8
+
+def _vanished(model) -> list[str]:
+    return [q["species"] for q in model.mech.quasi_steady]
 
 
-def removed_directions(document: dict) -> dict[str, tuple[dict, dict]]:
-    """Per vanished species: its (enthalpy, entropy) limit directions on the
-    document with THAT species restored and every other one still vanished."""
-    out = {}
-    for entry in document["mechanism"].get("quasi_steady", []):
-        restored = copy.deepcopy(document)
-        restored["mechanism"]["quasi_steady"] = [
-            e for e in restored["mechanism"]["quasi_steady"] if e["species"] != entry["species"]]
-        if not restored["mechanism"]["quasi_steady"]:
-            del restored["mechanism"]["quasi_steady"]
-        out[entry["species"]] = network.joint_limit_directions(restored, entry["species"])
+def lumped_steps(model) -> list[dict[int, int]]:
+    """Integer combinations of steps in which every vanished species cancels.
+
+    The null space of the vanished species' stoichiometry, in integers: for a
+    one-source one-sink intermediate it is the Briggs-Haldane lump (source +
+    sink); for O* made by `O2* + * -> 2 O*` and consumed by `CO* + O* -> ...`
+    it is S3 + 2 S4. Steps that carry no vanished species are left out (they
+    are reported on their own)."""
+    structure = model.structure if model.structure is not None else model.mech
+    vanished = _vanished(model)
+    if not vanished:
+        return []
+    ads = list(structure.adsorbates)
+    rows = []
+    for x in vanished:
+        row = []
+        for step in structure.steps:
+            if x == "*":
+                row.append(step["sites_right"] - step["sites_left"])
+            else:
+                a = ads.index(x)
+                row.append(step["products"].get(a, 0) - step["reactants"].get(a, 0))
+        rows.append(row)
+    touched = [j for j in range(len(structure.steps)) if any(r[j] for r in rows)]
+    if not touched:
+        return []
+    matrix = sp.Matrix([[r[j] for j in touched] for r in rows])
+    out = []
+    for vec in matrix.nullspace():
+        denom = sp.ilcm(*[sp.fraction(v)[1] for v in vec]) if vec else 1
+        ints = [int(v * denom) for v in vec]
+        g = int(np.gcd.reduce([abs(i) for i in ints if i])) or 1
+        ints = [i // g for i in ints]
+        if sum(1 for i in ints if i) < 2:
+            continue
+        if next(i for i in ints if i) < 0:
+            ints = [-i for i in ints]
+        out.append({structure.steps[touched[k]]["step_number"]: ints[k]
+                    for k in range(len(ints)) if ints[k]})
     return out
 
 
-def restored_document(document: dict, species: str) -> dict:
-    """The child with one species brought back: the parent of that limit."""
-    restored = copy.deepcopy(document)
-    restored["mechanism"]["quasi_steady"] = [
-        e for e in restored["mechanism"]["quasi_steady"] if e["species"] != species]
-    if not restored["mechanism"]["quasi_steady"]:
-        del restored["mechanism"]["quasi_steady"]
-    return restored
+def quantities(model) -> list[tuple[str, np.ndarray, str]]:
+    """(label, Psi coefficients, unit) for every candidate quantity, over the
+    structure's FULL landscape Psi; `readout` keeps the ones the reduced model
+    defines."""
+    from tcat_kinetics.thermo_model import landscape_frame
 
-
-def quantities(model) -> list[tuple[str, dict[str, float], str]]:
-    """The elementary quantities worth reading: (label, coefficients by name, unit).
-
-    Every fitted parameter; every pair DIFFERENCE of adsorption enthalpies and
-    entropies (on a saturated surface these are what competitive adsorption
-    measures); and, for each step whose gas terms cancel in the parent frame
-    (every step but the one carrying the overall reaction), the reverse barrier
-    Ea_-i = Ea_i - dH_rxn,i and the reaction enthalpy and entropy -- the
-    desorption barrier of an adsorption step, for instance.
-    """
-    names = list(model.names)
+    inner = model.inner if model.inner is not None else model
+    frame = landscape_frame(inner, [])
+    psi = list(frame["psi_names"])
+    index = {n: i for i, n in enumerate(psi)}
+    structure = inner.mech
+    ads = list(structure.adsorbates)
+    kinetic = inner.kinetic_positions or tuple(range(len(structure.steps)))
+    tst = inner.parameterisation == "tst-detailed-balance"
+    ln10_r = 2.302585092994046 * structure.gas_constant
     out = []
-    for n in names:
+
+    def vec(coeffs):
+        v = np.zeros(len(psi))
+        for n, c in coeffs.items():
+            v[index[n]] += c
+        return v
+
+    for n in psi:
         if n == "log10_scale":
             continue
-        unit = ("kJ/mol" if n.startswith(("Ea_", "dH_", "dHact_"))
-                else "J/(mol K)" if n.startswith(("dS_", "dSact_")) else "decades")
-        out.append((n, {n: 1.0}, unit))
-    ads = list(model.mech.adsorbates)
+        unit = ("kJ/mol" if n.startswith(("H_TS", "dH_", "Ea_", "dHact_")) else
+                "J/(mol K)" if n.startswith(("dS_", "S_TS", "dSact_")) else "decades")
+        out.append((n, vec({n: 1.0}), unit))
     for i, a in enumerate(ads):
         for b in ads[i + 1:]:
-            out.append((f"dH_{a} - dH_{b}", {f"dH_{a}": 1.0, f"dH_{b}": -1.0}, "kJ/mol"))
-            out.append((f"dS_{a} - dS_{b}", {f"dS_{a}": 1.0, f"dS_{b}": -1.0}, "J/(mol K)"))
-    structure = model.structure if model.structure is not None else model.mech
-    kinetic = model.kinetic_positions or tuple(range(len(structure.steps)))
-    for s_pos in kinetic:
-        step = structure.steps[s_pos]
-        if not np.allclose(model.gas_terms[:, s_pos], 0.0, atol=1e-6):
-            continue                  # the overall-reaction step: needs the gas enthalpy
-        row = model.ads_stoich[s_pos]
-        dh = {f"dH_{ads[a]}": float(row[a]) for a in range(len(ads)) if row[a]}
-        ds = {f"dS_{ads[a]}": float(row[a]) for a in range(len(ads)) if row[a]}
-        label = step["name"]
-        out.append((f"dH_rxn({label})", dict(dh), "kJ/mol"))
-        out.append((f"dS_rxn({label})", dict(ds), "J/(mol K)"))
-        k = structure.constant_names[step["forward_index"]]
-        barrier = f"Ea_{k}" if f"Ea_{k}" in names else f"dHact_{k}"
-        rev = {barrier: 1.0}
-        for n, v in dh.items():
-            rev[n] = rev.get(n, 0.0) - v
-        out.append((f"reverse barrier({label})", rev, "kJ/mol"))
+            out.append((f"dH_{a} - dH_{b}", vec({f"dH_{a}": 1.0, f"dH_{b}": -1.0}), "kJ/mol"))
+            out.append((f"dS_{a} - dS_{b}", vec({f"dS_{a}": 1.0, f"dS_{b}": -1.0}), "J/(mol K)"))
+    by_number = {}
+    for s_pos, pos in enumerate(kinetic):
+        step = structure.steps[pos]
+        number = step["step_number"]
+        by_number[number] = (s_pos, step)
+        gas_cancels = np.allclose(inner.gas_terms[:, pos], 0.0, atol=1e-6) if inner.gas_terms.size else True
+        h_ts = f"H_TS{number}"
+        reac = {f"dH_{ads[a]}": -float(nu) for a, nu in step["reactants"].items()}
+        prod = {f"dH_{ads[a]}": -float(nu) for a, nu in step["products"].items()}
+        out.append((f"forward barrier ({step['name']})", vec({h_ts: 1.0, **reac}), "kJ/mol"))
+        if gas_cancels:
+            out.append((f"reverse barrier ({step['name']})", vec({h_ts: 1.0, **prod}), "kJ/mol"))
+            rxn_h = {n: -v for n, v in prod.items()}
+            for n, v in reac.items():
+                rxn_h[n] = rxn_h.get(n, 0.0) + v
+            rxn_s = {n.replace("dH_", "dS_"): v for n, v in rxn_h.items()}
+            out.append((f"reaction enthalpy ({step['name']})", vec(rxn_h), "kJ/mol"))
+            out.append((f"reaction entropy ({step['name']})", vec(rxn_s), "J/(mol K)"))
+    for combo in lumped_steps(model):
+        label = " + ".join(f"{c if c != 1 else ''}S{n}" for n, c in combo.items()).replace("+ -", "- ")
+        gas = sum(c * inner.gas_terms[:, kinetic[by_number[n][0]]] for n, c in combo.items()) \
+            if inner.gas_terms.size else np.zeros(1)
+        h, s_ = {}, {}
+        for n, c in combo.items():
+            _s_pos, step = by_number[n]
+            for a, nu in step["products"].items():
+                h[f"dH_{ads[a]}"] = h.get(f"dH_{ads[a]}", 0.0) + c * nu
+                s_[f"dS_{ads[a]}"] = s_.get(f"dS_{ads[a]}", 0.0) + c * nu
+            for a, nu in step["reactants"].items():
+                h[f"dH_{ads[a]}"] = h.get(f"dH_{ads[a]}", 0.0) - c * nu
+                s_[f"dS_{ads[a]}"] = s_.get(f"dS_{ads[a]}", 0.0) - c * nu
+        note = "" if np.allclose(gas, 0.0, atol=1e-6) else ", surface part (the gas-phase overall reaction adds to it)"
+        out.append((f"lumped reaction enthalpy ({label}){note}", vec(h), "kJ/mol"))
+        out.append((f"lumped reaction entropy ({label}){note}", vec(s_), "J/(mol K)"))
     return out
 
 
-def _dot(c: dict, d: dict) -> float:
-    return float(sum(v * d.get(n, 0.0) for n, v in c.items()))
+def readout(model, theta, covariance) -> list[dict]:
+    """Every quantity the REDUCED model defines, with its value and 95 % half-width.
 
-
-def limit_bounds(model, theta, *, level: float = 0.95) -> dict[str, dict]:
-    """How far along each vanished species' direction the data let the parent go.
-
-    The parent of `vanish(X)` is the child with X restored (its own pair free
-    again). Along X's enthalpy direction from the child's point, t = +inf IS the
-    child; walking t down, the parent's residual eventually exceeds the F-form
-    threshold (one direction, n_eff from the child's own residual) against the
-    child's. Everything with a positive enthalpy component along the direction
-    is then at least its value at t_min, everything negative at most. A SCAN
-    at the child's other parameters, not a profile: conditional, and labelled.
-    """
-    import jax.numpy as jnp
-    from tcat_fit import threshold as _threshold
-    from tcat_kinetics.thermo_model import build_from_spec
-
-    from .score import joint_residual_fn
-
-    child_fn = joint_residual_fn(model)
-    r_child = np.asarray(child_fn(jnp.asarray(theta)))
-    rss_child = float(r_child @ r_child)
-    n_eff = _threshold.effective_n([r_child])
-    gate = _threshold.f_form_threshold(n_eff, int(model.n_free), n_removed=1, level=level)
-    directions = removed_directions(model.mech.document)
-    out = {}
-    for species, (dh, _ds) in directions.items():
-        doc = restored_document(model.mech.document, species)
-        parent = build_from_spec(mech_mod.from_document(doc), model.runs)
-        fn = joint_residual_fn(parent)
-        step = np.zeros(len(parent.names))
-        for n, v in dh.items():
-            step[list(parent.names).index(n)] = v
-        base = np.asarray([dict(zip(model.names, theta))[n] for n in parent.names])
-
-        def ratio(t):
-            r = np.asarray(fn(jnp.asarray(base + t * step)))
-            return float(r @ r) / rss_child if np.isfinite(r).all() else float("inf")
-
-        t_hi = SCAN_START_KJ
-        at_start = ratio(t_hi)
-        record = {"gate": gate, "ratio_at_start": at_start, "start_kJ": t_hi,
-                  "direction": dh, "note": "a scan at the child's other parameters, not a profile"}
-        if not at_start <= gate:
-            record.update(t_min_kJ=None, note=record["note"] + "; the parent at the scan's "
-                          "start does not reproduce the child, so no bound is reported")
-            out[species] = record
-            continue
-        t_lo, found = t_hi, False
-        while t_lo > SCAN_MIN_KJ:
-            t_next = t_lo - SCAN_STEP_KJ
-            if not ratio(t_next) <= gate:
-                found = True
-                lo, hi = t_next, t_lo
-                break
-            t_lo = t_next
-        if not found:
-            record.update(t_min_kJ=None, note=record["note"] + f"; within the gate down to "
-                          f"{SCAN_MIN_KJ:.0f} kJ/mol: the data bound nothing along this limit")
-            out[species] = record
-            continue
-        for _ in range(BISECTIONS):
-            mid = 0.5 * (lo + hi)
-            if ratio(mid) <= gate:
-                hi = mid
-            else:
-                lo = mid
-        record.update(t_min_kJ=float(hi), ratio_at_t_min=ratio(hi))
-        out[species] = record
-    return out
-
-
-def readout(model, theta, covariance, *, bounds: dict | None = None) -> list[dict]:
-    """Classify every elementary quantity against the removed directions.
-
-    Each row: `quantity`, `unit`, `value` (at the child's point; for a quantity
-    that moves this value is the gauge's, not the data's), `status` in
-    {"measured", "bounded", "not measured"}, `half_width_95` for a measured
-    one, `bound` ({"side": ">=" | "<=", "value", "species"}) for a bounded one,
-    and `moves_with` naming the limits it moves along.
-    """
+    A quantity is defined when its Psi coefficients annihilate every direction a
+    limit removed; its value is then the same at every point of the limit's
+    equivalence class, and its variance is c' Sigma c on the model's own
+    parameters. Rows: `quantity`, `unit`, `value`, `half_width_95`,
+    `is_parameter` (a coordinate of the fit itself)."""
     theta = np.asarray(theta, dtype=float)
     cov = np.asarray(covariance, dtype=float)
-    index = {n: i for i, n in enumerate(model.names)}
-    directions = removed_directions(model.mech.document)
-    bounds = bounds or {}
+    if model.inner is None:
+        select = np.eye(len(model.names))
+        removed = np.zeros((len(model.names), 0))
+    else:
+        select, removed = model.psi_select, model.removed
+    from tcat_kinetics.thermo_model import landscape_frame
+
+    inner = model.inner if model.inner is not None else model
+    psi_matrix = landscape_frame(inner, [])["psi_matrix"]
+    # Psi at the child's point (any member of the equivalence class will do)
+    psi_point = psi_matrix @ model.to_structure(theta) if model.inner is not None else psi_matrix @ theta
     rows = []
-    for label, coeffs, unit in quantities(model):
-        c = np.zeros(len(model.names))
-        for n, v in coeffs.items():
-            c[index[n]] = v
-        value = float(c @ theta)
-        moves = {sp: (_dot(coeffs, dh), _dot(coeffs, ds)) for sp, (dh, ds) in directions.items()}
-        moving = {sp: m for sp, m in moves.items()
-                  if abs(m[0]) > INVARIANCE_TOL or abs(m[1]) > INVARIANCE_TOL}
-        row = {"quantity": label, "unit": unit, "value": value,
-               "moves_with": sorted(moving), "held": [n for n in coeffs if n in model.held]}
-        if not moving:
-            var = float(c @ cov @ c) if np.isfinite(cov).all() else float("nan")
-            row.update(status="measured",
-                       half_width_95=1.96 * np.sqrt(var) if np.isfinite(var) and var >= 0 else None)
-        else:
-            enthalpic = {sp: m[0] for sp, m in moving.items() if abs(m[0]) > INVARIANCE_TOL}
-            if len(moving) == 1 and len(enthalpic) == 1:
-                (sp, ch), = enthalpic.items()
-                b = bounds.get(sp) or {}
-                t_min = b.get("t_min_kJ")
-                if t_min is not None:
-                    row.update(status="bounded", bound={
-                        "species": sp, "side": ">=" if ch > 0 else "<=",
-                        "value": value + ch * t_min})
-                else:
-                    row.update(status="not measured",
-                               why=f"moves along vanish({sp}); no bound from the scan")
-            else:
-                row.update(status="not measured",
-                           why="moves along " + ", ".join(f"vanish({s})" for s in sorted(moving))
-                               + (" (entropy only)" if not enthalpic else ""))
-        rows.append(row)
+    for label, c_psi, unit in quantities(model):
+        if removed.shape[1] and np.max(np.abs(c_psi @ removed)) > INVARIANCE_TOL:
+            continue                          # needs a vanished species' energy
+        # the functional on the model's own parameters: Psi = select @ theta + removed @ t
+        c_theta = select.T @ c_psi if model.inner is not None else psi_matrix.T @ c_psi
+        value = float(c_psi @ psi_point)
+        var = float(c_theta @ cov @ c_theta) if np.isfinite(cov).all() else float("nan")
+        rows.append({"quantity": label, "unit": unit, "value": value,
+                     "half_width_95": 1.96 * np.sqrt(var) if np.isfinite(var) and var >= 0 else None,
+                     "is_parameter": bool(np.count_nonzero(c_theta) == 1 and np.isclose(np.abs(c_theta).max(), 1.0))})
     return rows

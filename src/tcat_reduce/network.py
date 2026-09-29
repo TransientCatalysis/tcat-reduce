@@ -47,6 +47,7 @@ import copy
 import re
 from dataclasses import dataclass, field
 
+import numpy as np
 import sympy as sp
 
 from tcat_kinetics import mechanism as mech_mod
@@ -900,66 +901,45 @@ def _structure(document: dict):
     return mech_mod.from_document(doc)
 
 
-def _joint_raw_directions(document: dict, species: str) -> tuple[dict, dict]:
-    """(enthalpy, entropy) directions of G_species -> +inf, every transition
-    state and other species fixed, in the joint model's names, BEFORE any
-    earlier gauge is eliminated.
+def _joint_model(document: dict):
+    """The joint model of a document, built without data: names and linear maps only."""
+    from tcat_kinetics.thermo_model import build_from_spec
 
-    Adsorbate X (dH_X measured from its gas parent and a bare site): H_X up,
-    so dH_X +1 and every forward barrier measured FROM X down by its power p;
-    S_X down, so dS_X -1 and those terms' activation entropy up by p. The
-    vacancy: H_* up, so every dH_a -1 (each adsorbate is measured from a site)
-    and every site-consuming forward barrier -p; S_* down, so every dS_a +1
-    and those terms' activation entropy +p. A reverse term is derived by
-    detailed balance and follows by itself.
-    """
-    names = {p["name"] for p in document.get("free_parameters", [])}
-    mech = _structure(document)
-    index = None if species == "*" else mech.adsorbates.index(species)
-    ln10_r = 2.302585092994046 * mech.gas_constant
-    dh: dict[str, float] = {}
-    ds: dict[str, float] = {}
-    if species == "*":
-        for a in mech.adsorbates:
-            dh[f"dH_{a}"] = -1.0
-            ds[f"dS_{a}"] = +1.0
-    else:
-        dh[f"dH_{species}"] = +1.0
-        ds[f"dS_{species}"] = -1.0
-    for step in mech.steps:
-        p = mech_mod.species_power(step, "forward", index)
-        if not p or step["forward_index"] is None:
-            continue
-        k = mech.constant_names[step["forward_index"]]
-        if f"Ea_{k}" in names:
-            dh[f"Ea_{k}"] = dh.get(f"Ea_{k}", 0.0) - p
-            ds[f"log10A_{k}"] = ds.get(f"log10A_{k}", 0.0) + p / ln10_r
-        else:
-            dh[f"dHact_{k}"] = dh.get(f"dHact_{k}", 0.0) - p
-            ds[f"dSact_{k}"] = ds.get(f"dSact_{k}", 0.0) + p
-    return dh, ds
+    return build_from_spec(mech_mod.from_document(document), ())
 
 
 def joint_limit_directions(document: dict, species: str) -> tuple[dict, dict]:
-    """The (enthalpy, entropy) directions of a joint `vanish(species)` on THIS
-    document, with the components along every earlier vanished species' gauge
-    eliminated: the child is invariant along those species' directions, so a
-    multiple of each may be added freely, and the one that zeroes its held
-    pair is the direction the free parameters can actually move along."""
-    from tcat_kinetics.thermo_model import gauge_names
+    """The (enthalpy, entropy) directions of a joint `vanish(species)`, in the
+    PARENT document's own parameter names.
 
-    names = [p["name"] for p in document.get("free_parameters", [])] + ["log10_scale"]
-    dh, ds = _joint_raw_directions(document, species)
-    for entry in document["mechanism"].get("quasi_steady", []):
-        gh, gs = gauge_names(names, document, entry["species"])
-        eh, es = _joint_raw_directions(document, entry["species"])
-        for d, e, g in ((dh, eh, gh), (ds, es, gs)):
-            if d.get(g) and e.get(g):
-                c = d[g] / e[g]
-                for n, v in e.items():
-                    d[n] = d.get(n, 0.0) - c * v
-    clean = lambda d: {n: v for n, v in d.items() if abs(v) > 1e-12}
-    return clean(dh), clean(ds)
+    On the energy landscape (`thermo_model.landscape_frame`) an adsorbate's limit
+    is its own coordinate pair and the free site's is every surface state moving
+    down by its number of sites; the direction is written there and carried into
+    whatever coordinates the parent uses -- barrier coordinates for an unreduced
+    parent, landscape coordinates (decomposed along the parent's own removed
+    directions) for a parent that already has a vanished species. What the data
+    must be blind to for the limit to be free."""
+    from tcat_kinetics.thermo_model import landscape_frame
+
+    model = _joint_model(document)
+    inner = model.inner if model.inner is not None else model
+    ads = list(inner.mech.adsorbates)
+    entry = {"species": species}
+    if species == "*":
+        taken = {e["species"] for e in document["mechanism"].get("quasi_steady", [])}
+        entry["reference_adsorbate"] = next(a for a in ads if a not in taken)
+    new = landscape_frame(inner, [entry])["removed"]
+    full = landscape_frame(inner, [])
+    out = []
+    for col in range(new.shape[1]):
+        d_psi = new[:, col]
+        if model.inner is None:
+            d = np.linalg.solve(full["psi_matrix"], d_psi)
+        else:
+            basis = np.hstack([model.psi_select, model.removed])
+            d = np.linalg.solve(basis, d_psi)[:model.psi_select.shape[1]]
+        out.append({n: float(v) for n, v in zip(model.names, d) if abs(v) > 1e-12})
+    return out[0], out[1]
 
 
 def vanish_direction(document: dict, species: str) -> dict[str, float]:
@@ -979,6 +959,22 @@ def vanish_direction(document: dict, species: str) -> dict[str, float]:
         if p and name is not None:
             out[name] = float(p)
     return out
+
+
+def _landscape_description(name: str) -> str:
+    if name.startswith("H_TS"):
+        return (f"enthalpy of step {name[4:]}'s transition state, measured from its reactants' gas "
+                "parents and free sites (kJ/mol)")
+    if name.startswith("logA_TS"):
+        return (f"log10 prefactor of step {name[7:]} measured from its reactants' gas parents: "
+                "log10 A + sum(nu dS_a) / (R ln 10)")
+    if name.startswith("S_TS"):
+        return f"entropy of step {name[4:]}'s transition state from its reactants' gas parents (J/mol/K)"
+    if "-" in name:
+        kind, rest = name.split("_", 1)
+        a, ref = rest.split("-", 1)
+        return f"{'enthalpy' if kind == 'dH' else 'entropy'} of {a} relative to {ref} (competitive adsorption)"
+    return f"{name} (from its gas parent and a bare site)"
 
 
 def vanish(document: dict, species: str, *, parent_values: dict | None = None) -> Rewrite:
@@ -1012,22 +1008,29 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
     _strip_lineage(child)
     entry = {"species": species, "reference": {"step": reference[0], "direction": reference[1]},
              "notes": f"{ref_name} is the unit: w_{species} = {ref_name} theta_{species} of the parent"}
-    gauge = ()
+    removed_joint = ()
     if is_joint(document):
-        # The pair the limit makes unmeasurable, held at the PARENT's values:
-        # any value is a representative (the child is invariant along the
-        # limit), and the parent's is the one at which the warm start is the
-        # embedding point exactly. It is not a measurement, and the readout
-        # says so (`tcat_reduce.readout`).
-        from tcat_kinetics.thermo_model import gauge_names
-
-        names = [p["name"] for p in document.get("free_parameters", [])] + ["log10_scale"]
-        gauge = gauge_names(names, document, species)
-        if parent_values is None or not all(g in parent_values for g in gauge):
-            raise ValueError(
-                f"vanish({species!r}) on a joint specification holds {list(gauge)} at the "
-                "parent's fitted values; pass parent_values")
-        entry["gauge"] = {g: float(parent_values[g]) for g in gauge}
+        # The child is written on the energy landscape: transition states and the
+        # adsorbates that remain. A vanished adsorbate simply has no coordinate;
+        # the saturated surface reads every surface energy against the most
+        # abundant surface intermediate, whose own pair is the coordinate the
+        # limit removes (`thermo_model._build_quasi_steady`).
+        if species == "*":
+            taken = {e["species"] for e in document["mechanism"].get("quasi_steady", [])}
+            remaining = [a for a in parent.adsorbates if a not in taken]
+            if parent_values is None:
+                raise ValueError(
+                    "vanish('*') on a joint specification reads surface energies against the most "
+                    "abundant surface intermediate, chosen from the parent's fit; pass parent_values")
+            # most strongly bound = most abundant on a saturated surface; the choice
+            # only sets which relative energies are displayed, never the model
+            reference_ads = min(remaining, key=lambda a: parent_values.get(f"dH_{a}", 0.0))
+            entry["reference_adsorbate"] = reference_ads
+            entry["notes"] += (f"; surface energies relative to {reference_ads}, the most strongly "
+                               "bound adsorbate at the parent (every transition state once per site)")
+            removed_joint = (f"dH_{reference_ads}", f"dS_{reference_ads}")
+        else:
+            removed_joint = (f"dH_{species}", f"dS_{species}")
     child["mechanism"].setdefault("quasi_steady", []).append(entry)
     scaled = {}
     for step, direction in _terms(parent):
@@ -1040,8 +1043,7 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
     params = []
     for entry in document.get("free_parameters", []):
         if is_joint(document):
-            params.append(copy.deepcopy(entry))      # physical names: nothing renamed
-            continue
+            continue                                  # rewritten on the landscape below
         if entry["name"] == ref_name:
             continue
         entry = copy.deepcopy(entry)
@@ -1056,6 +1058,13 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
                                     f"({species} quasi-steady; scaled units)")
         params.append(entry)
     child["free_parameters"] = params
+    if is_joint(document):
+        from tcat_kinetics.thermo_model import landscape_names
+
+        names_j, boxes = landscape_names(child)
+        child["free_parameters"] = [
+            {"name": n, "bounds": list(boxes[n]), "description": _landscape_description(n)}
+            for n in names_j if n != "log10_scale"]
     tag = "vacancy" if species == "*" else _safe(species).lower().strip("_")
     child["spec_id"] = f"{document['spec_id']}-vanish-{tag}"
     child["name"] = (f"{document.get('name', document['spec_id'])}; "
@@ -1075,10 +1084,11 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
         + (", ".join(f"{n} -> {n}/{ref_name}" + (f"^{p}" if p != 1 else "") for n, p in scaled.items())
            or "no other term scaled")
         + f"; {parent.n_constants} -> {child_mech.n_constants} free constants")
-    if gauge:
-        derivation += f"; joint: {gauge[0]}, {gauge[1]} held (the gauge of the limit)"
+    if removed_joint:
+        derivation += (f"; joint: on the energy landscape, {removed_joint[0]} and {removed_joint[1]} "
+                       "are the coordinates the limit removes")
     return Rewrite(move="vanish", steps=(species,), document=child, derivation=derivation,
-                   removed=tuple(gauge) if gauge else (ref_name,), added=(), renamed=renamed,
+                   removed=tuple(removed_joint) if removed_joint else (ref_name,), added=(), renamed=renamed,
                    linear=linear, eliminated=_vanish_closed_form(child, species))
 
 
