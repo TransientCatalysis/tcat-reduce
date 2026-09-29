@@ -782,7 +782,7 @@ def _units_product(a: str, b: str) -> str | None:
     return f"log10({sp.simplify(fa * fb)})"
 
 
-def apply(document: dict, move: str, steps: tuple) -> Rewrite:
+def apply(document: dict, move: str, steps: tuple, *, parent_values: dict | None = None) -> Rewrite:
     """Dispatch by move name; what `propose.py` hands to the tool.
 
     `vanish` takes a SPECIES, ``steps = (name,)``; every other move takes step
@@ -793,7 +793,7 @@ def apply(document: dict, move: str, steps: tuple) -> Rewrite:
     for)."""
     if move == "vanish":
         (species,) = steps
-        return vanish(document, species)
+        return vanish(document, species, parent_values=parent_values)
     if document.get("mechanism", {}).get("quasi_steady"):
         raise ValueError(
             f"{move}: {document.get('spec_id')} declares quasi-steady species "
@@ -845,8 +845,6 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
     The vacancy `*` is a candidate like any adsorbate: its limit is the
     saturated surface.
     """
-    if is_joint(document):
-        return []
     mech = mech_mod.from_document(document)
     if any(s["constraint"] is not None or s["denominator"] is not None
            or s["rate_sites"] != s["sites_left"] for s in mech.steps):
@@ -858,18 +856,27 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
         if name in already:
             continue
         index = None if name == "*" else mech.adsorbates.index(name)
-        reference = None
-        for step, direction in _terms(mech):
+        # The reference is the term carrying the FEWEST other species (the
+        # vacancy counted), step order and forward first on a tie. The unit
+        # term can never be scaled again, so a reference that also carries the
+        # vacancy closes the saturated-surface limit for good: measured on the
+        # joint CO-oxidation ladder, where CO2*'s first-in-order term was
+        # `CO2* + * -> CO* + O*` and vanish(*) then had no candidate.
+        options = []
+        for order, (step, direction) in enumerate(_terms(mech)):
             if _term_constant(mech, step, direction) is None:
                 continue
             if mech_mod.species_power(step, direction, index) != 1:
                 continue
             if any(mech_mod.species_power(step, direction, o) for o in others):
                 continue
-            reference = (step["step_number"], direction)
-            break
-        if reference is None:
+            side = step["reactants"] if direction == "forward" else step["products"]
+            sites = step["rate_sites"] if direction == "forward" else step["sites_right"]
+            crowd = len([a for a in side if a != index]) + (1 if sites and index is not None else 0)
+            options.append((crowd, order, (step["step_number"], direction)))
+        if not options:
             continue
+        reference = min(options)[2]
         if index is not None:
             produced = any(
                 (step["products"].get(index, 0) if d == "forward" else step["reactants"].get(index, 0))
@@ -885,10 +892,84 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
     return out
 
 
+def _structure(document: dict):
+    """The document's mechanism with every quasi-steady declaration removed:
+    the elementary step structure the thermochemistry is written on."""
+    doc = copy.deepcopy(document)
+    doc["mechanism"].pop("quasi_steady", None)
+    return mech_mod.from_document(doc)
+
+
+def _joint_raw_directions(document: dict, species: str) -> tuple[dict, dict]:
+    """(enthalpy, entropy) directions of G_species -> +inf, every transition
+    state and other species fixed, in the joint model's names, BEFORE any
+    earlier gauge is eliminated.
+
+    Adsorbate X (dH_X measured from its gas parent and a bare site): H_X up,
+    so dH_X +1 and every forward barrier measured FROM X down by its power p;
+    S_X down, so dS_X -1 and those terms' activation entropy up by p. The
+    vacancy: H_* up, so every dH_a -1 (each adsorbate is measured from a site)
+    and every site-consuming forward barrier -p; S_* down, so every dS_a +1
+    and those terms' activation entropy +p. A reverse term is derived by
+    detailed balance and follows by itself.
+    """
+    names = {p["name"] for p in document.get("free_parameters", [])}
+    mech = _structure(document)
+    index = None if species == "*" else mech.adsorbates.index(species)
+    ln10_r = 2.302585092994046 * mech.gas_constant
+    dh: dict[str, float] = {}
+    ds: dict[str, float] = {}
+    if species == "*":
+        for a in mech.adsorbates:
+            dh[f"dH_{a}"] = -1.0
+            ds[f"dS_{a}"] = +1.0
+    else:
+        dh[f"dH_{species}"] = +1.0
+        ds[f"dS_{species}"] = -1.0
+    for step in mech.steps:
+        p = mech_mod.species_power(step, "forward", index)
+        if not p or step["forward_index"] is None:
+            continue
+        k = mech.constant_names[step["forward_index"]]
+        if f"Ea_{k}" in names:
+            dh[f"Ea_{k}"] = dh.get(f"Ea_{k}", 0.0) - p
+            ds[f"log10A_{k}"] = ds.get(f"log10A_{k}", 0.0) + p / ln10_r
+        else:
+            dh[f"dHact_{k}"] = dh.get(f"dHact_{k}", 0.0) - p
+            ds[f"dSact_{k}"] = ds.get(f"dSact_{k}", 0.0) + p
+    return dh, ds
+
+
+def joint_limit_directions(document: dict, species: str) -> tuple[dict, dict]:
+    """The (enthalpy, entropy) directions of a joint `vanish(species)` on THIS
+    document, with the components along every earlier vanished species' gauge
+    eliminated: the child is invariant along those species' directions, so a
+    multiple of each may be added freely, and the one that zeroes its held
+    pair is the direction the free parameters can actually move along."""
+    from tcat_kinetics.thermo_model import gauge_names
+
+    names = [p["name"] for p in document.get("free_parameters", [])] + ["log10_scale"]
+    dh, ds = _joint_raw_directions(document, species)
+    for entry in document["mechanism"].get("quasi_steady", []):
+        gh, gs = gauge_names(names, document, entry["species"])
+        eh, es = _joint_raw_directions(document, entry["species"])
+        for d, e, g in ((dh, eh, gh), (ds, es, gs)):
+            if d.get(g) and e.get(g):
+                c = d[g] / e[g]
+                for n, v in e.items():
+                    d[n] = d.get(n, 0.0) - c * v
+    clean = lambda d: {n: v for n, v in d.items() if abs(v) > 1e-12}
+    return clean(dh), clean(ds)
+
+
 def vanish_direction(document: dict, species: str) -> dict[str, float]:
-    """The limit's direction in log10 constants: +p on every term carrying the
-    species to the power p, the reference included. What the data must be
-    blind to for the limit to be free."""
+    """The limit's direction: per-temperature, +p on every term's log10
+    constant carrying the species to the power p, the reference included; on a
+    joint document, the ENTHALPY direction of G_species -> +inf (taking dH to
+    infinity at any fixed dS is the limit at every temperature). What the data
+    must be blind to for the limit to be free."""
+    if is_joint(document):
+        return joint_limit_directions(document, species)[0]
     mech = mech_mod.from_document(document)
     index = None if species == "*" else mech.adsorbates.index(species)
     out = {}
@@ -900,7 +981,7 @@ def vanish_direction(document: dict, species: str) -> dict[str, float]:
     return out
 
 
-def vanish(document: dict, species: str) -> Rewrite:
+def vanish(document: dict, species: str, *, parent_values: dict | None = None) -> Rewrite:
     """theta_X -> 0 with every term carrying it fast: X becomes quasi-steady.
 
     Every rate term carrying theta_X^p has its constant scaled by lambda^p and
@@ -929,9 +1010,25 @@ def vanish(document: dict, species: str) -> Rewrite:
 
     child = copy.deepcopy(document)
     _strip_lineage(child)
-    child["mechanism"].setdefault("quasi_steady", []).append(
-        {"species": species, "reference": {"step": reference[0], "direction": reference[1]},
-         "notes": f"{ref_name} is the unit: w_{species} = {ref_name} theta_{species} of the parent"})
+    entry = {"species": species, "reference": {"step": reference[0], "direction": reference[1]},
+             "notes": f"{ref_name} is the unit: w_{species} = {ref_name} theta_{species} of the parent"}
+    gauge = ()
+    if is_joint(document):
+        # The pair the limit makes unmeasurable, held at the PARENT's values:
+        # any value is a representative (the child is invariant along the
+        # limit), and the parent's is the one at which the warm start is the
+        # embedding point exactly. It is not a measurement, and the readout
+        # says so (`tcat_reduce.readout`).
+        from tcat_kinetics.thermo_model import gauge_names
+
+        names = [p["name"] for p in document.get("free_parameters", [])] + ["log10_scale"]
+        gauge = gauge_names(names, document, species)
+        if parent_values is None or not all(g in parent_values for g in gauge):
+            raise ValueError(
+                f"vanish({species!r}) on a joint specification holds {list(gauge)} at the "
+                "parent's fitted values; pass parent_values")
+        entry["gauge"] = {g: float(parent_values[g]) for g in gauge}
+    child["mechanism"].setdefault("quasi_steady", []).append(entry)
     scaled = {}
     for step, direction in _terms(parent):
         p = mech_mod.species_power(step, direction, index)
@@ -942,6 +1039,9 @@ def vanish(document: dict, species: str) -> Rewrite:
     ref_bounds = (declared.get(ref_name) or {}).get("bounds")
     params = []
     for entry in document.get("free_parameters", []):
+        if is_joint(document):
+            params.append(copy.deepcopy(entry))      # physical names: nothing renamed
+            continue
         if entry["name"] == ref_name:
             continue
         entry = copy.deepcopy(entry)
@@ -975,17 +1075,28 @@ def vanish(document: dict, species: str) -> Rewrite:
         + (", ".join(f"{n} -> {n}/{ref_name}" + (f"^{p}" if p != 1 else "") for n, p in scaled.items())
            or "no other term scaled")
         + f"; {parent.n_constants} -> {child_mech.n_constants} free constants")
+    if gauge:
+        derivation += f"; joint: {gauge[0]}, {gauge[1]} held (the gauge of the limit)"
     return Rewrite(move="vanish", steps=(species,), document=child, derivation=derivation,
-                   removed=(ref_name,), added=(), renamed=renamed, linear=linear,
-                   eliminated=_vanish_closed_form(child))
+                   removed=tuple(gauge) if gauge else (ref_name,), added=(), renamed=renamed,
+                   linear=linear, eliminated=_vanish_closed_form(child, species))
 
 
-def _vanish_closed_form(document: dict) -> dict[str, str]:
-    """sympy's closed form of each scaled coverage, for the REPORT only.
+#: The closed form is written only for a balance of at most this order in the
+#: new w (the rate-law-numerics rule: never above quadratic).
+CLOSED_FORM_MAX_ORDER = 2
+
+
+def _vanish_closed_form(document: dict, species: str) -> dict[str, str]:
+    """sympy's closed form of the NEWLY vanished species' scaled coverage, for
+    the REPORT only, with every earlier w kept as a symbol.
 
     The integrator solves the algebraic rows by Newton on ln w; this is what a
     reader expects to see beside them (for the vacancy, linear: w_* = N / D).
-    Empty where sympy finds no single positive root."""
+    One equation in one unknown, and only up to quadratic order: solving every
+    w jointly as a polynomial system ran for more than an hour on the third
+    CO-oxidation limit (2026-09-29), for a string nobody computes with. Empty
+    where the balance is above that order or has no single positive root."""
     try:
         mech = mech_mod.from_document(document)
         idx = {q["index"]: q["species"] for q in mech.quasi_steady}
@@ -1010,19 +1121,21 @@ def _vanish_closed_form(document: dict) -> dict[str, str]:
 
         rates = [term(s, "forward") - (term(s, "reverse") if s["reversible"] else 0)
                  for s in mech.steps]
-        rows = []
-        for q in mech.quasi_steady:
-            if q["index"] is None:
-                net = sum(r * (s["sites_right"] - s["sites_left"]) for r, s in zip(rates, mech.steps))
-            else:
-                a = q["index"]
-                net = sum(r * (s["products"].get(a, 0) - s["reactants"].get(a, 0))
-                          for r, s in zip(rates, mech.steps))
-            rows.append(sp.expand(net))
-        solutions = sp.solve(rows, list(w.values()), dict=True)
+        q = next(q for q in mech.quasi_steady if q["species"] == species)
+        if q["index"] is None:
+            net = sum(r * (s["sites_right"] - s["sites_left"]) for r, s in zip(rates, mech.steps))
+        else:
+            a = q["index"]
+            net = sum(r * (s["products"].get(a, 0) - s["reactants"].get(a, 0))
+                      for r, s in zip(rates, mech.steps))
+        unknown = w[species]
+        row = sp.expand(net)
+        if sp.Poly(row, unknown).degree() > CLOSED_FORM_MAX_ORDER:
+            return {}
+        solutions = sp.solve(row, unknown)
         if len(solutions) != 1:
             return {}
-        return {str(sym): str(sp.simplify(expr)) for sym, expr in solutions[0].items()}
+        return {str(unknown): str(sp.simplify(solutions[0]))}
     except Exception:                                     # noqa: BLE001 -- prose only
         return {}
 

@@ -277,10 +277,10 @@ def enumerate_moves(document: dict) -> list[Move]:
     moves: list[Move] = []
     consumed: set[tuple] = set()
     # Species limits: a coverage taken to zero with every term carrying it
-    # fast. Per-temperature only (the joint model refuses quasi-steady
-    # species). On a document that already has one, the step moves would
+    # fast; on a joint document the direction is the species' enthalpy going
+    # to +inf with every transition state fixed. On a document that already has one, the step moves would
     # renumber the steps its references name, so only species limits remain.
-    species_moves = [] if joint else [
+    species_moves = [
         Move("vanish", (x,), network.vanish_direction(document, x),
              note=("the saturated surface: every site-consuming term fast, theta_* -> 0"
                    if x == "*" else f"{x} quasi-steady: every term carrying it fast, theta -> 0"))
@@ -311,7 +311,13 @@ def enumerate_moves(document: dict) -> list[Move]:
         consumed.add(("merge", (p, c)))
     from . import qss as _qss
 
+    vanishable = {x for x, _ref in network.vanishable_species(document)}
     for x, p, c in _qss.qss_candidates(document):
+        if x in vanishable:
+            # the same Briggs-Haldane limit as vanish(x) (w_x from x's balance is
+            # (k_p m_p + k_-c m_c') / (k_-p + k_c) whatever the grammar calls it),
+            # and only vanish composes with later species limits
+            continue
         if joint:
             d = {}
             for name in (_speed_name(document, f"k{p}"), _speed_name(document, f"k{c}")):

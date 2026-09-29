@@ -228,7 +228,10 @@ def _reduce(ctx: RunContext) -> None:
         rows, rewrites, kept = [], [], []
         for candidate in candidates:
             try:
-                rewrites.append(network.apply(document, candidate.move, candidate.steps))
+                rewrites.append(network.apply(
+                    document, candidate.move, candidate.steps,
+                    parent_values=(dict(zip(evidence.parameter_names, map(float, evidence.theta)))
+                                   if joint else None)))
                 kept.append(candidate)
             except ValueError as exc:
                 rows.append({"move": candidate.move, "steps": list(candidate.steps),
@@ -242,7 +245,17 @@ def _reduce(ctx: RunContext) -> None:
                 raise ToolError("no candidate could be refitted; see the log for each failure")
             stop_reason = "no candidate of the last accepted rung could be refitted"
             break
-        best = min(scorable, key=lambda s: s.ratio)
+        # Among candidates the GATE accepted, the one the data is most blind to
+        # (the proposer's sensitivity), not the smallest ratio: between free
+        # limits the ratio differences are the scoring optimiser's noise, and on
+        # the joint ladder "smallest ratio" let an equilibration that blocks every
+        # later species limit win on a fourth-decimal difference. No candidate
+        # accepted: the best ratio, so the rejection minted is the closest one.
+        sensitivity = {id(sc): c.proposed_from.get("sensitivity", float("inf"))
+                       for c, sc in zip(kept, scored_all)}
+        accepted = [sc for sc in scorable if sc.verdict == "accepted"]
+        best = (min(accepted, key=lambda sc: (sensitivity[id(sc)], sc.ratio)) if accepted
+                else min(scorable, key=lambda sc: sc.ratio))
         if joint:
             # Same rule as below, on the joint path: the scoring fits are
             # residual-only since 2026-09-29 (handoff section 3), so the

@@ -557,11 +557,15 @@ def test_a_species_already_vanished_or_never_produced_is_not_a_candidate():
         network.apply(a.document, "vanish", ("*",))
 
 
-def test_a_joint_document_offers_no_species_limit():
+def test_a_joint_document_offers_every_species_limit_and_refuses_one_without_the_parents_values():
     thermo = SPECS / "model-spec-co-ox-thermo.json"
     if not thermo.exists():
         pytest.skip("thermo example not generated")
-    assert network.vanishable_species(json.loads(thermo.read_text("utf-8"))) == []
+    doc = json.loads(thermo.read_text("utf-8"))
+    names = [x for x, _ in network.vanishable_species(doc)]
+    assert set(names) == {"*", "CO*", "O2*", "O*", "CO2*"}
+    with pytest.raises(ValueError, match="parent_values"):
+        network.apply(doc, "vanish", ("O*",))
 
 
 def test_lineage_composes_across_rungs_to_the_input_specification():

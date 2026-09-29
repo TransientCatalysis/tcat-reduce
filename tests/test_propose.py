@@ -133,7 +133,10 @@ def test_every_grammar_move_is_enumerated_with_its_direction_in_the_right_vocabu
 
     keys = {m.key: m.direction for m in enumerate_moves(_parent())}
     assert keys[("equilibrate", (2,))] == {"k2": 1.0, "k_2": 1.0}
-    assert keys[("qss", (4, 5))] == {"k5": 1.0, "k_4": 1.0}
+    # the Briggs-Haldane limit of CO2* is written as vanish(CO2*), which composes
+    # with later species limits; the same direction, so qss(4,5) is not repeated
+    assert keys[("vanish", ("CO2*",))] == {"k5": 1.0, "k_4": 1.0}
+    assert ("qss", (4, 5)) not in keys
     keys = {m.key: m.direction for m in enumerate_moves(_irreversible_45())}
     assert keys[("merge", (4, 5))] == {"k5": 1.0}
     assert ("equilibrate", (4,)) not in keys and ("equilibrate", (5,)) not in keys
