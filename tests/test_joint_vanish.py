@@ -212,3 +212,19 @@ def test_an_infinite_row_withholds_only_the_intervals_that_involve_it():
     rows = {r["quantity"]: r for r in readout.readout(parent, _theta(parent), cov)}
     assert rows["dH_CO*"]["half_width_95"] is not None
     assert rows["logA_TS5"]["half_width_95"] is None           # it involves log10A_k5
+
+
+def test_evaluate_defines_what_the_reduced_model_keeps_and_nothing_else():
+    """An energy-diagram point: the parent defines every state; after vanish(O*)
+    the O* state is not a quantity of the model, and CO*'s still is -- with the
+    parent's value at the embedding point."""
+    runs = _runs(41)
+    parent = _model(_doc(), runs)
+    (x, _doc0, before, rw), = _chain(runs, ("O*",))
+    child = _model(rw.document, runs)
+    cov_p, cov_c = np.eye(parent.n_params), np.eye(child.n_params)
+    assert readout.evaluate(parent, _theta(parent), cov_p, {"dH_O*": 1.0})["defined"]
+    assert not readout.evaluate(child, _theta(child), cov_c, {"dH_O*": 1.0})["defined"]
+    co_p = readout.evaluate(parent, _theta(parent), cov_p, {"dH_CO*": 1.0})
+    co_c = readout.evaluate(child, _theta(child), cov_c, {"dH_CO*": 1.0})
+    assert co_c["defined"] and co_c["value"] == pytest.approx(co_p["value"], abs=1e-9)

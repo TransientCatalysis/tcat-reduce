@@ -199,3 +199,36 @@ def readout(model, theta, covariance) -> list[dict]:
                      "half_width_95": 1.96 * np.sqrt(var) if np.isfinite(var) and var >= 0 else None,
                      "is_parameter": bool(np.count_nonzero(c_theta) == 1 and np.isclose(np.abs(c_theta).max(), 1.0))})
     return rows
+
+
+def evaluate(model, theta, covariance, coeffs: dict, offset: float = 0.0) -> dict:
+    """Any linear combination of the landscape coordinates (`coeffs` over the full
+    landscape's names: H_TS{n}, S_TS{n} or logA_TS{n}, dH_{a}, dS_{a}), with its
+    95 % half-width, and whether the reduced model DEFINES it -- the same rule as
+    `readout`: its coefficients must annihilate every direction a limit removed.
+    What an energy diagram is drawn from; `offset` carries a gas-phase term."""
+    from tcat_kinetics.thermo_model import landscape_frame
+
+    inner = model.inner if model.inner is not None else model
+    frame = landscape_frame(inner, [])
+    psi = list(frame["psi_names"])
+    c_psi = np.zeros(len(psi))
+    for name, c in coeffs.items():
+        c_psi[psi.index(name)] += float(c)
+    theta = np.asarray(theta, dtype=float)
+    cov = np.asarray(covariance, dtype=float)
+    if model.inner is None:
+        c_theta = frame["psi_matrix"].T @ c_psi
+        psi_point = frame["psi_matrix"] @ theta
+        defined = True
+    else:
+        defined = not (model.removed.shape[1] and np.max(np.abs(c_psi @ model.removed)) > INVARIANCE_TOL)
+        c_theta = model.psi_select.T @ c_psi
+        psi_point = frame["psi_matrix"] @ model.to_structure(theta)
+    if not defined:
+        return {"defined": False, "value": float("nan"), "half_width_95": None}
+    nz = np.flatnonzero(np.abs(c_theta) > 0)
+    sub = cov[np.ix_(nz, nz)]
+    var = float(c_theta[nz] @ sub @ c_theta[nz]) if nz.size and np.isfinite(sub).all() else float("nan")
+    return {"defined": True, "value": float(c_psi @ psi_point) + offset,
+            "half_width_95": 1.96 * np.sqrt(var) if np.isfinite(var) and var >= 0 else None}
