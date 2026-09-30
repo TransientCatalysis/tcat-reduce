@@ -140,6 +140,10 @@ def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") ->
         runs.append(_data.run_from(mech, document, table, dt, observed_species))
     if not runs:
         raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
+    if settings.get("pulses") is not None:
+        # the same window the fitter applied, or the parent's residual is recomputed on
+        # different data and the evidence check fails for a reason that is not the fit
+        runs = [_data.window_pulses(r, mech.gas, int(settings["pulses"])) for r in runs]
     return runs, settings
 
 
@@ -276,7 +280,7 @@ def joint_residual_fn(model):
     from tcat_kinetics import integrate as _int
     from tcat_fit.joint import at_observed
 
-    _integrate, production = _int.compile_integrator(model.mech)
+    _integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     _, _, _, _, iscale = model.slices()
     ys = [jnp.asarray(run.y) for run in model.runs]
@@ -309,7 +313,7 @@ def joint_evidence(mech, runs: list, report: dict, settings: dict) -> JointEvide
     """Recompute the joint parent at its recorded optimum and hold it to the report."""
     from tcat_kinetics.thermo_model import build_from_spec
 
-    model = build_from_spec(mech, runs)
+    model = build_from_spec(mech, runs, solver=settings.get("solver"))
     if list(model.names) != list(report.get("parameters", [])):
         raise EvidenceMismatch(
             f"the joint report's parameters {report.get('parameters')} are not the model this "
@@ -376,7 +380,7 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
     scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
     scored.n_eff_total = float(sum(evidence.n_eff))
     try:
-        child_model = build_from_spec(child, evidence.runs)
+        child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
         scored.n_removed = int(evidence.model.n_free - child_model.n_free)
         scored.dof = max(scored.n_eff_total - evidence.n_parameters, 1.0)
         scored.threshold = _threshold.f_form_threshold(
@@ -415,7 +419,7 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
     from tcat_fit import joint as _joint
 
     child = mech_mod.from_document(scored.rewrite.document)
-    child_model = build_from_spec(child, evidence.runs)
+    child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
     result = _joint.fit_joint(child_model, np.asarray(scored.results[0].theta, dtype=float),
                               n_multistart=multistart,
                               max_nfev=int(evidence.settings.get("max_nfev", 600)),
@@ -433,7 +437,7 @@ def evidence_from_joint_result(child, runs: list, result, settings: dict) -> Joi
     """A rung's joint refit as the evidence for the NEXT rung."""
     from tcat_kinetics.thermo_model import build_from_spec
 
-    model = build_from_spec(child, runs)
+    model = build_from_spec(child, runs, solver=settings.get("solver"))
     residuals = joint_residuals(model, result.theta)
     rss = [float(r @ r) for r in residuals]
     return JointEvidence(mech=child, runs=runs, settings=settings, model=model,
