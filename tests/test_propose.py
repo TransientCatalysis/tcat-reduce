@@ -275,3 +275,14 @@ def test_the_saturated_surface_null_direction_proposes_the_vacancy_limit():
     assert {c.key for c in candidates} == {("vanish", ("*",)), ("vanish", ("O*",))}
     assert all(r["sensitivity"] > 0.05 for r in ranking if r["move"] != "vanish"
                or r["steps"] not in (["*"], ["O*"]))
+
+
+def test_moves_the_data_cannot_see_at_all_are_tied_and_a_species_limit_wins_the_tie():
+    """equilibrate(5) at 1.5e-14 against vanish(CO2*) at 2.3e-14 is a float-floor
+    difference, and taking the equilibration ended the joint ladder (2026-09-30)."""
+    from tcat_reduce.propose import winner_key
+    tied = [("equilibrate", 1.5e-14, 1.0), ("vanish", 2.3e-14, 1.0001)]
+    assert min(tied, key=lambda t: winner_key(*t))[0] == "vanish"
+    # a SEEN difference is not a tie: the less sensitive move still wins
+    seen = [("equilibrate", 1e-6, 1.0), ("vanish", 1e-3, 0.99)]
+    assert min(seen, key=lambda t: winner_key(*t))[0] == "equilibrate"

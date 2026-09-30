@@ -239,6 +239,27 @@ def proposals_for_loadings(document: dict, loadings: dict[str, float], source: d
 #: the same cut `derivcheck.solution_geometry` calls a flat direction.
 SENSITIVITY_CUT = 0.05
 
+#: Below this the data cannot see a move's direction at all -- it is the float
+#: floor of ||J d||/||d||/sigma_1, not a measurement -- so two moves under it
+#: are TIED, and the tie is broken by what each leaves possible (`winner_key`).
+#: Measured 2026-09-30 on the joint TST parent: equilibrate(5) at 1.5e-14 beat
+#: vanish(CO2*) at 2.3e-14 and, because the grammar writes no species limit
+#: beside an equilibrated step, ended the ladder one rung later.
+SENSITIVITY_TIE = 1e-10
+
+#: Among tied moves, the one that keeps the most later moves writable first: a
+#: species limit leaves every step move and every other species limit open; a
+#: merge or lump removes one step; an equilibration blocks later species limits.
+MOVE_PREFERENCE = {"vanish": 0, "qss": 1, "merge": 1, "lump": 1, "equilibrate": 2}
+
+
+def winner_key(move: str, sensitivity: float, ratio: float) -> tuple:
+    """How the ladder orders ACCEPTED candidates: the move the data is most blind
+    to, with moves below `SENSITIVITY_TIE` tied and the tie broken by
+    `MOVE_PREFERENCE`, then by the residual ratio."""
+    blind = sensitivity < SENSITIVITY_TIE
+    return (0.0 if blind else sensitivity, MOVE_PREFERENCE.get(move, 3) if blind else 0, ratio)
+
 
 @dataclass(frozen=True)
 class Move:

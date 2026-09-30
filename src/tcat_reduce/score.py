@@ -392,10 +392,12 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
                                                SCORE_MAX_NFEV_JOINT),
                                   seed_label=f"{child.spec_id}:reduce", guards=False)
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
-        scored.verdict = "refit-failed"
+        # the joint fitter refuses non-solutions by raising (fragile 47), which is a
+        # verdict on the candidate, not a failure of the machinery
+        scored.verdict = "refit-inadmissible" if "INADMISSIBLE" in str(exc) else "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
         if log:
-            log(f"  {rewrite.move}{rewrite.steps}: joint refit failed: {scored.message}")
+            log(f"  {rewrite.move}{rewrite.steps}: joint refit {scored.verdict}: {scored.message}")
         return scored
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])

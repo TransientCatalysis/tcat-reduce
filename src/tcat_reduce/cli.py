@@ -254,7 +254,8 @@ def _reduce(ctx: RunContext) -> None:
         sensitivity = {id(sc): c.proposed_from.get("sensitivity", float("inf"))
                        for c, sc in zip(kept, scored_all)}
         accepted = [sc for sc in scorable if sc.verdict == "accepted"]
-        best = (min(accepted, key=lambda sc: (sensitivity[id(sc)], sc.ratio)) if accepted
+        best = (min(accepted, key=lambda sc: propose.winner_key(
+                    sc.rewrite.move, sensitivity[id(sc)], sc.ratio)) if accepted
                 else min(scorable, key=lambda sc: sc.ratio))
         if joint:
             # Same rule as below, on the joint path: the scoring fits are

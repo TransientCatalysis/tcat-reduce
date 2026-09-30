@@ -116,12 +116,30 @@ def test_the_saturated_surface_reads_every_surface_energy_against_the_most_abund
     assert "dH_O2*-CO*" in child.names and "dH_CO*" not in child.names
 
 
-def test_on_the_landscape_each_later_limit_is_a_single_coordinate():
+def test_a_later_limit_raises_the_species_with_the_transition_states_around_it_held():
+    """Depletion outrunning generation, in the child's own coordinates: O*'s energy
+    goes up and the barrier out of it (S4, whose activation coordinates survive the
+    earlier limits because no reactant of S4 vanished and S4 consumes no free site)
+    comes down by as much, so the transition state does not move."""
     runs = _runs(41)
     steps = _chain(runs, ("CO2*", "*", "O*"))
     _x, doc, _before, _rw = steps[2]
-    dh, ds = network.joint_limit_directions(doc, "O*")
-    assert dh == {"dH_O*-CO*": 1.0}
+    dh, _ds = network.joint_limit_directions(doc, "O*")
+    assert dh == pytest.approx({"dH_O*-CO*": 1.0, "Ea_k4": -1.0})
+
+
+def test_bounds_on_original_parameters_survive_onto_the_reduced_ones():
+    """PI, 2026-09-30. A step no limit moves keeps its own activation parameters as
+    coordinates, so their bounds are the parent's exactly; before, its transition-
+    state pair carried only an interval hull, and the CO2* child reached dS#_k3 =
+    +21.7 J/(mol K) on a transition-state fit."""
+    runs = _runs(41)
+    (_x, _doc, before, rw), = _chain(runs, ("CO2*",))
+    child = _model(rw.document, runs)
+    for name in ("log10A_k3", "Ea_k4", "dH_O*", "dS_CO*"):
+        i, j = child.names.index(name), before.names.index(name)
+        assert (child.lower[i], child.upper[i]) == (before.lower[j], before.upper[j]), name
+    assert "H_TS5" in child.names            # step 5's reactant vanished: its transition state
 
 
 def test_the_child_at_its_embedding_point_is_the_parent_pushed_any_distance_along_the_limit():
