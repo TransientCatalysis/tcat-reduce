@@ -286,3 +286,16 @@ def test_moves_the_data_cannot_see_at_all_are_tied_and_a_species_limit_wins_the_
     # a SEEN difference is not a tie: the less sensitive move still wins
     seen = [("equilibrate", 1e-6, 1.0), ("vanish", 1e-3, 0.99)]
     assert min(seen, key=lambda t: winner_key(*t))[0] == "equilibrate"
+
+
+def test_the_furthest_point_in_the_box_along_a_limit_uses_the_free_directions():
+    """Reachability's programme: push along d as far as the box allows, with the
+    limit's other removed directions free. A point outside the box in a coordinate
+    only the free direction moves is rescued by it; without it, nothing is feasible."""
+    import numpy as np
+    from tcat_reduce.score import _furthest_in_box
+    lo, hi = np.array([0.0, 0.0]), np.array([10.0, 1.0])
+    t, point = _furthest_in_box(np.array([2.0, 5.0]), np.array([1.0, 0.0]), lo, hi)
+    assert t is None                                        # coordinate 2 is out, d cannot move it
+    t, point = _furthest_in_box(np.array([2.0, 5.0]), np.array([1.0, 0.0]), lo, hi, [np.array([0.0, 1.0])])
+    assert t == pytest.approx(8.0) and point[0] == pytest.approx(10.0) and 0.0 <= point[1] <= 1.0

@@ -247,6 +247,23 @@ def _reduce(ctx: RunContext) -> None:
                              "verdict": "rewrite-refused", "message": str(exc)})
                 ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
         scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
+        # REACHABILITY (PI, 2026-09-30): a limit the gate accepts must be reproduced
+        # by the parent pushed along the limit to the edge of its physical box;
+        # otherwise the child relies on a regime the parent's bounds exclude.
+        def check_reachable(candidate, sc):
+            free = ()
+            if joint and candidate.move == "vanish":
+                free = (network.joint_limit_directions(document, candidate.steps[0])[1],)
+            reach = score.reachability(sc, evidence, candidate.proposed_from.get("direction") or {}, free)
+            sc.reachability = reach
+            ctx.log(f"  {candidate.move}{candidate.steps}: {reach['message']}")
+            if not reach["reachable"]:
+                sc.verdict, sc.message = "unreachable", reach["message"]
+
+        candidate_of = {id(sc): c for c, sc in zip(kept, scored_all)}
+        for candidate, sc in zip(kept, scored_all):
+            if sc.verdict == "accepted":
+                check_reachable(candidate, sc)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
             if not rungs:
@@ -270,9 +287,14 @@ def _reduce(ctx: RunContext) -> None:
             # residual-only since 2026-09-29 (handoff section 3), so the
             # winner's geometry and intervals come from its guarded refit.
             try:
+                winner = candidate_of[id(best)]
                 best = score.refit_with_guards_joint(best, evidence)
                 ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted jointly with "
                         f"guards: ratio {best.ratio:.4f} -> {best.verdict}")
+                if best.verdict == "accepted":
+                    # the guarded refit may reach a better optimum than the scoring
+                    # fit, and a better one is exactly what may lie outside the box
+                    check_reachable(winner, best)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"
                 best.message = (f"the guarded joint refit of the winner failed: "
@@ -289,9 +311,12 @@ def _reduce(ctx: RunContext) -> None:
             # on the closure spec's equilibrate(4), whose derived K4 sits at
             # 1e14-1e24 and makes the DAE row (K Pf - Pr)/(1 + K) degenerate.
             try:
+                winner = candidate_of[id(best)]
                 best = score.refit_with_guards(best, evidence)
                 ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
                         f"ratio {best.ratio:.4f} -> {best.verdict}")
+                if best.verdict == "accepted":
+                    check_reachable(winner, best)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"
                 best.message = (f"the guarded refit of the winner failed: {type(exc).__name__}: "

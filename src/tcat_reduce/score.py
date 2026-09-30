@@ -490,6 +490,8 @@ class ScoredCandidate:
     verdict: str = "unscored"
     message: str = ""
     warm_start: list[dict] = field(default_factory=list)
+    #: `reachability`'s verdict on an accepted candidate (None: not tested)
+    reachability: dict = None
     level: float = LEVEL
     multistart: int = SCORE_MULTISTART
 
@@ -669,6 +671,7 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "multistart": scored.multistart,
         "verdict": scored.verdict,
         "message": scored.message,
+        "reachability": _jsonable(scored.reachability) if scored.reachability else None,
         "child_spec_id": rw.document["spec_id"],
         "child_n_free_constants": mech_mod.from_document(rw.document).n_constants,
         "relations": list(rw.relations),
@@ -716,3 +719,96 @@ def _jsonable(value):
     if isinstance(value, (np.bool_,)):
         return bool(value)
     raise TypeError(f"not JSON serialisable: {type(value).__name__}")
+
+
+# ------------------------------------------------------------ reachability
+
+def _furthest_in_box(p0, d, lo, hi, free=()):
+    """The largest t with p0 + t d + sum_k u_k free_k inside [lo, hi] for SOME u
+    (a linear programme), and the point there; None when no t is feasible. The free
+    directions are the limit's other removed directions -- a joint species limit
+    removes an (enthalpy, entropy) pair, and the entropy it lands on is not the
+    limit's to fix."""
+    from scipy.optimize import linprog
+
+    F = np.column_stack([d] + [np.asarray(f, dtype=float) for f in free])
+    lo, hi, p0 = (np.asarray(v, dtype=float) for v in (lo, hi, p0))
+    c = np.zeros(F.shape[1]); c[0] = -1.0                      # maximise t
+    A = np.vstack([F, -F]); b = np.concatenate([hi - p0, p0 - lo])
+    res = linprog(c, A_ub=A, b_ub=b, bounds=[(None, None)] * F.shape[1], method="highs")
+    if res.status == 3:                                        # unbounded: the box never binds
+        return np.inf, None
+    if not res.success:
+        return None, None
+    return float(res.x[0]), p0 + F @ res.x
+
+
+def reachability(scored: ScoredCandidate, evidence, direction: dict, free=()) -> dict:
+    """Is the child REACHABLE inside the parent's physical box? (PI, 2026-09-30.)
+
+    A limit at infinity leaves the parent's box by construction (a species limit
+    puts the species above the transition state that consumes it; a fast-step
+    limit exceeds its bound). The limit is physical only if the parent, pushed
+    along the limit's direction until the first bound is reached, already
+    reproduces the child: the child's optimum is mapped back to the parent's
+    coordinates (the representative nearest the parent's own optimum), moved
+    along `direction` as far as the box allows, and the parent's residual there
+    is held to the child's with the same F-form threshold the gate uses.
+
+    Returns {"reachable", "ratio" (RSS parent-at-edge / RSS child), "t" (how far
+    along the direction the box allowed), "message"}.
+    """
+    if not direction or not scored.results:
+        return {"reachable": True, "ratio": float("nan"), "t": float("nan"),
+                "message": "no limit direction to test"}
+    joint = getattr(evidence, "kind", None) == "joint"
+    child_mech = mech_mod.from_document(scored.rewrite.document)
+    rss_child = float(sum(scored.rss_child))
+    rss_edge, ts = 0.0, []
+    if joint:
+        from tcat_kinetics.thermo_model import build_from_spec
+
+        parent = evidence.model
+        child = build_from_spec(child_mech, evidence.runs, solver=evidence.settings.get("solver"))
+        theta_c = np.asarray(scored.results[0].theta, dtype=float)
+        s = child.to_structure(theta_c)
+        p0 = np.asarray(parent.from_structure(s) if parent.inner is not None else s, dtype=float)
+        d = np.asarray([direction.get(n, 0.0) for n in parent.names], dtype=float)
+        fr = [np.asarray([f.get(n, 0.0) for n in parent.names], dtype=float) for f in free]
+        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr)
+        if t is None or point is None:
+            return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+                    "message": "no point on the limit's directions through the child lies inside the "
+                               "parent's box"}
+        rss_edge = float(sum(float(r @ r) for r in joint_residuals(parent, point)))
+        ts.append(t)
+    else:
+        names = list(evidence.mech.constant_names)
+        kb = _fit.constant_bounds(evidence.mech)
+        d = np.asarray([direction.get(n, 0.0) for n in names], dtype=float)
+        for i, run in enumerate(evidence.runs):
+            def f(P, run=run):
+                warm = scored.rewrite.warm_start(_with_derived(evidence.mech, run, dict(zip(names, P))))
+                return np.asarray([warm[n] for n in child_mech.constant_names], dtype=float)
+            P_opt = np.asarray([evidence.log10[i][n] for n in names], dtype=float)
+            base = f(P_opt)
+            W = np.column_stack([f(P_opt + np.eye(len(names))[j]) - base for j in range(len(names))])
+            theta_c = np.asarray(scored.results[i].log10_k, dtype=float)
+            P0 = P_opt + np.linalg.pinv(W, rcond=1e-10) @ (theta_c - base)
+            t, point = _furthest_in_box(P0, d, kb[:, 0], kb[:, 1])
+            if t is None or point is None:
+                return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+                        "message": f"{run.label}: no point on the limit's line through the child lies "
+                                   "inside the parent's box"}
+            plain = _plain_residual(evidence.mech, run, evidence.settings)
+            r = plain(np.concatenate([point, [scored.results[i].log10_scale]]))
+            rss_edge += float(r @ r)
+            ts.append(t)
+    ratio = rss_edge / rss_child if rss_child > 0 else float("inf")
+    ok = bool(np.isfinite(ratio) and ratio <= scored.threshold)
+    msg = (f"the parent at the edge of its box along the limit (t = {min(ts):.3g}) reproduces the "
+           f"child to a residual ratio {ratio:.4g} against the gate's {scored.threshold:.4g}")
+    if not ok:
+        msg = ("unreachable: " + msg + " -- the child relies on a regime the parent's physical "
+               "bounds exclude")
+    return {"reachable": ok, "ratio": float(ratio), "t": float(min(ts)), "message": msg}
