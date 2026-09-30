@@ -188,7 +188,13 @@ def readout(model, theta, covariance) -> list[dict]:
         # the functional on the model's own parameters: Psi = select @ theta + removed @ t
         c_theta = select.T @ c_psi if model.inner is not None else psi_matrix.T @ c_psi
         value = float(c_psi @ psi_point)
-        var = float(c_theta @ cov @ c_theta) if np.isfinite(cov).all() else float("nan")
+        # Only the entries this quantity involves: a parameter pinned at a bound has an
+        # infinite row, and reading the whole matrix let that one row erase every
+        # interval in the table, including those of quantities it does not touch
+        # (notebook 5, 2026-09-30: 28 quantities, none with an interval).
+        nz = np.flatnonzero(np.abs(c_theta) > 0)
+        sub = cov[np.ix_(nz, nz)]
+        var = float(c_theta[nz] @ sub @ c_theta[nz]) if nz.size and np.isfinite(sub).all() else float("nan")
         rows.append({"quantity": label, "unit": unit, "value": value,
                      "half_width_95": 1.96 * np.sqrt(var) if np.isfinite(var) and var >= 0 else None,
                      "is_parameter": bool(np.count_nonzero(c_theta) == 1 and np.isclose(np.abs(c_theta).max(), 1.0))})

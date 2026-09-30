@@ -199,3 +199,16 @@ def test_the_readout_reports_only_what_the_reduced_model_defines_and_equals_the_
     for q, r in rows.items():
         if q in prow:
             assert r["value"] == pytest.approx(prow[q], abs=1e-9), q
+
+
+def test_an_infinite_row_withholds_only_the_intervals_that_involve_it():
+    """A parameter pinned at a bound has an infinite row; a quantity that does not
+    involve it keeps its interval."""
+    runs = _runs(41)
+    parent = _model(_doc(), runs)
+    cov = np.eye(parent.n_params)
+    j = parent.names.index("log10A_k5")
+    cov[j, :] = cov[:, j] = np.inf
+    rows = {r["quantity"]: r for r in readout.readout(parent, _theta(parent), cov)}
+    assert rows["dH_CO*"]["half_width_95"] is not None
+    assert rows["logA_TS5"]["half_width_95"] is None           # it involves log10A_k5
