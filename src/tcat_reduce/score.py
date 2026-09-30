@@ -723,7 +723,7 @@ def _jsonable(value):
 
 # ------------------------------------------------------------ reachability
 
-def _furthest_in_box(p0, d, lo, hi, free=()):
+def _furthest_in_box(p0, d, lo, hi, free=(), gain=None):
     """The largest t with p0 + t d + sum_k u_k free_k inside [lo, hi] for SOME u
     (a linear programme), and the point there; None when no t is feasible. The free
     directions are the limit's other removed directions -- a joint species limit
@@ -733,7 +733,12 @@ def _furthest_in_box(p0, d, lo, hi, free=()):
 
     F = np.column_stack([d] + [np.asarray(f, dtype=float) for f in free])
     lo, hi, p0 = (np.asarray(v, dtype=float) for v in (lo, hi, p0))
-    c = np.zeros(F.shape[1]); c[0] = -1.0                      # maximise t
+    # maximise the limit's PROGRESS: t, plus gain_k u_k for a free direction that
+    # also advances it (a species limit sends G = H - T S up, so its entropy
+    # direction advances the limit at -T per J/(mol K))
+    c = np.zeros(F.shape[1]); c[0] = -1.0
+    if gain is not None:
+        c[1:] = -np.asarray(gain, dtype=float)
     A = np.vstack([F, -F]); b = np.concatenate([hi - p0, p0 - lo])
     res = linprog(c, A_ub=A, b_ub=b, bounds=[(None, None)] * F.shape[1], method="highs")
     if res.status == 3:                                        # unbounded: the box never binds
@@ -743,7 +748,7 @@ def _furthest_in_box(p0, d, lo, hi, free=()):
     return float(res.x[0]), p0 + F @ res.x
 
 
-def reachability(scored: ScoredCandidate, evidence, direction: dict, free=()) -> dict:
+def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
     """Is the child REACHABLE inside the parent's physical box? (PI, 2026-09-30.)
 
     A limit at infinity leaves the parent's box by construction (a species limit
@@ -787,7 +792,8 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=()) ->
                     p0[j] = cvals[n]
                 elif abs(d[j]) < 1e-12:
                     e = np.zeros(parent.n_params); e[j] = 1.0; fr.append(e)
-        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr)
+        g = list(gain or []) + [0.0] * (len(fr) - len(gain or []))
+        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr, g)
         if t is None or point is None:
             return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
                     "message": "no point on the limit's directions through the child lies inside the "

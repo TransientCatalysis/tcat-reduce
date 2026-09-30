@@ -251,10 +251,14 @@ def _reduce(ctx: RunContext) -> None:
         # by the parent pushed along the limit to the edge of its physical box;
         # otherwise the child relies on a regime the parent's bounds exclude.
         def check_reachable(candidate, sc):
-            free = ()
+            free, gain = (), None
             if joint and candidate.move == "vanish":
+                # the entropy direction is free AND advances the limit: G = H - T S goes
+                # up as S goes down, at the campaign's mean inverse temperature
                 free = (network.joint_limit_directions(document, candidate.steps[0])[1],)
-            reach = score.reachability(sc, evidence, candidate.proposed_from.get("direction") or {}, free)
+                t_ref = 1.0 / float(np.mean([1.0 / r.temperature_K for r in runs]))
+                gain = (-t_ref / 1000.0,)
+            reach = score.reachability(sc, evidence, candidate.proposed_from.get("direction") or {}, free, gain)
             sc.reachability = reach
             ctx.log(f"  {candidate.move}{candidate.steps}: {reach['message']}")
             if not reach["reachable"]:
