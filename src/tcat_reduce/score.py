@@ -771,10 +771,22 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=()) ->
         parent = evidence.model
         child = build_from_spec(child_mech, evidence.runs, solver=evidence.settings.get("solver"))
         theta_c = np.asarray(scored.results[0].theta, dtype=float)
-        s = child.to_structure(theta_c)
-        p0 = np.asarray(parent.from_structure(s) if parent.inner is not None else s, dtype=float)
         d = np.asarray([direction.get(n, 0.0) for n in parent.names], dtype=float)
         fr = [np.asarray([f.get(n, 0.0) for n in parent.names], dtype=float) for f in free]
+        if child.inner is not None:                      # a landscape child: through the structure
+            s = child.to_structure(theta_c)
+            p0 = np.asarray(parent.from_structure(s) if parent.inner is not None else s, dtype=float)
+        else:
+            # a child in the parent's own coordinates less the removed ones (an
+            # equilibration): the parent's optimum with the shared names set to the
+            # child's values, and every parameter the child lacks free
+            p0 = np.asarray(evidence.theta, dtype=float).copy()
+            cvals = dict(zip(child.names, theta_c))
+            for j, n in enumerate(parent.names):
+                if n in cvals:
+                    p0[j] = cvals[n]
+                elif abs(d[j]) < 1e-12:
+                    e = np.zeros(parent.n_params); e[j] = 1.0; fr.append(e)
         t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr)
         if t is None or point is None:
             return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
