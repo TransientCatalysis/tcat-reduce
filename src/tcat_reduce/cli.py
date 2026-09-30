@@ -173,6 +173,14 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
     return record, report, ensemble
 
 
+#: The model-spec schema version the rewrites write against (network, qss).
+CHILD_SCHEMA_VERSION = "0.6.0"
+
+
+def _version_tuple(version: str) -> tuple:
+    return tuple(int(p) for p in str(version).split(".")[:3])
+
+
 def _reduce(ctx: RunContext) -> None:
     method = _require_method(ctx)
     parent_document = _read_spec(ctx.input_path(0))
@@ -340,6 +348,13 @@ def _reduce(ctx: RunContext) -> None:
 
     from tcat_data import validate_model_spec
 
+    # The rewrites write fields (`quasi_steady`, `modified`, structured rate laws)
+    # that exist from schema CHILD_SCHEMA_VERSION on, so a child declares at least
+    # that version, whatever its parent declared. Found 2026-09-30: the TST
+    # example was still on 0.1.0 and its every species-limit child failed
+    # validation on fields the schema it named did not have.
+    if _version_tuple(child_document.get("schema_version", "0.0.0")) < _version_tuple(CHILD_SCHEMA_VERSION):
+        child_document["schema_version"] = CHILD_SCHEMA_VERSION
     check = validate_model_spec(child_document)
     if not check.ok:
         raise ToolError(f"the reduced specification is not valid:\n{check.render()}")
