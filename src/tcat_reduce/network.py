@@ -859,7 +859,8 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
     """(species, reference term) pairs the `vanish` move can act on.
 
     A species qualifies when it is not already quasi-steady, every step is
-    plain mass action with no constraint (the limit is defined there), some
+    plain mass action -- a thermodynamic-closure constraint allowed, an equilibrated
+    step or a rational rate law not (the limit is defined there), some
     term carries it to the first power without carrying another quasi-steady
     species (that term is the reference: the first such in step order,
     forward before reverse), and -- for an adsorbate -- some term produces it

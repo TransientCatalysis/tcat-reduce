@@ -1,10 +1,10 @@
 """Species limits on the JOINT (thermodynamically consistent) parameterisation.
 
-`vanish(X)` there is G_X -> +inf with every transition state and every other
-species fixed: along X's enthalpy direction the parent's constants move and the
-child's do not, the parent's output converges onto the child's, and the child
-holds X's unmeasurable pair (its gauge) at the parent's values. The readout then
-says which elementary quantities the reduced fit still measures.
+`vanish(X)` there is depletion outrunning generation: X's free energy rises with every
+transition state and every other species fixed. Along X's enthalpy direction the
+parent's constants move and the child's do not, the parent's output converges onto
+the child's, and the child has no coordinate for X at all. The readout then says
+which elementary quantities the reduced fit still measures.
 """
 
 from __future__ import annotations
@@ -99,8 +99,8 @@ def test_a_joint_vanish_removes_a_pair_and_holds_nothing():
     runs = _runs(41)
     (x, _doc0, before, rw), = _chain(runs, ("CO2*",))
     child = _model(rw.document, runs)
-    assert child.held == {} and "gauge" not in rw.document["mechanism"]["quasi_steady"][0]
-    assert before.n_free - child.n_free == 2 and rw.n_removed == 2
+    assert "gauge" not in rw.document["mechanism"]["quasi_steady"][0]
+    assert before.n_params - child.n_params == 2 and rw.n_removed == 2
     assert rw.removed == ("dH_CO2*", "dS_CO2*")
     assert "dH_CO2*" not in child.names and "H_TS5" in child.names
     # the least-crowded reference: CO2* -> CO2 + *, not CO2* + * -> CO* + O*

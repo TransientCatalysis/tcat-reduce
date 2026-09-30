@@ -236,10 +236,7 @@ class JointEvidence:
 
     @property
     def n_parameters(self) -> int:
-        # FREE parameters: a quasi-steady species' gauge pair is held, and a
-        # held pair is not a parameter the gate may count (n_params would read
-        # a joint vanish as removing nothing).
-        return int(getattr(self.model, "n_free", self.model.n_params))
+        return int(self.model.n_params)
 
     @property
     def parameter_names(self) -> list[str]:
@@ -381,7 +378,7 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
     scored.n_eff_total = float(sum(evidence.n_eff))
     try:
         child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
-        scored.n_removed = int(evidence.model.n_free - child_model.n_free)
+        scored.n_removed = int(evidence.model.n_params - child_model.n_params)
         scored.dof = max(scored.n_eff_total - evidence.n_parameters, 1.0)
         scored.threshold = _threshold.f_form_threshold(
             scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
