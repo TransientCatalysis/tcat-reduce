@@ -81,7 +81,7 @@ def _bare(name: str) -> str:
     return name[6:] if name.startswith("log10_") else name
 
 
-_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+)$")
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+'?)$")
 _PHYSICAL_ADS = re.compile(r"^(dH|dS)_(.+\*)$")
 
 

@@ -203,8 +203,10 @@ def test_lumping_through_the_equilibrated_intermediate_writes_the_site_divisor()
     assert step["equation"] == "CO* + O* -> CO2 + 2 *" and step["reversible"] is False
     assert step["rate_law"]["site_exponent"] == -1
     assert [a["name"] for a in rw.document["mechanism"]["adsorbates"]] == ["CO*", "O2*", "O*"]
-    assert rw.removed == ("K4", "k5") and rw.added == ("k4",) and rw.n_removed == 1
-    assert [p["name"] for p in rw.document["free_parameters"]] == ["k1", "k_1", "k2", "k3", "k_3", "k4"]
+    assert rw.removed == ("K4", "k5") and rw.added == ("k4'",) and rw.n_removed == 1
+    # the lumped constant is K4 k5: a MODIFIED constant, so it carries a prime
+    assert [p["name"] for p in rw.document["free_parameters"]] == ["k1", "k_1", "k2", "k3", "k_3", "k4'"]
+    assert step["modified"] == ["forward"]
     assert "theta_*^-1" in rw.derivation
 
 
@@ -212,13 +214,13 @@ def test_the_lumped_constants_warm_start_is_the_parents_log10_product():
     rw = network.lump_steps(_rung3(), 4, 5)
     warm = rw.warm_start({"k1": 3.43, "k_1": 0.57, "k2": -0.37, "k3": 0.16, "k_3": 12.99,
                           "K4": -1.68, "k5": 7.49})
-    assert warm["k4"] == pytest.approx(-1.68 + 7.49)
+    assert warm["k4'"] == pytest.approx(-1.68 + 7.49)
     assert warm["k_3"] == 12.99 and "K4" not in warm and "k5" not in warm
 
 
 def test_the_lumped_constants_box_is_the_sum_of_the_parents_boxes():
     rw = network.lump_steps(_rung3(), 4, 5)
-    entry = next(p for p in rw.document["free_parameters"] if p["name"] == "k4")
+    entry = next(p for p in rw.document["free_parameters"] if p["name"] == "k4'")
     # K4 in [-21, 21] (the projection of k4, k_4 in [-8, 13]) and k5 in [-8, 13].
     assert entry["bounds"] == [-29.0, 34.0] and entry["units"] == "log10(1/s)"
 
@@ -323,7 +325,7 @@ def test_every_rewrite_records_its_constants_lineage_for_the_fitters_seed():
 
     assert network.equilibrate(_parent(), 4).document["extensions"]["parameter_lineage"]["K4"] == \
         {"kind": "ratio", "of": ["k4", "k_4"]}
-    assert network.lump_steps(_rung3(), 4, 5).document["extensions"]["parameter_lineage"]["k4"] == \
+    assert network.lump_steps(_rung3(), 4, 5).document["extensions"]["parameter_lineage"]["k4'"] == \
         {"kind": "product", "of": ["K4", "k5"]}
     assert qss.qss_lump(_rung_irr5(), "CO2*").document["extensions"]["parameter_lineage"]["Q4a"] == \
         {"kind": "ratio", "of": ["k_4", "k5"]}
@@ -360,15 +362,16 @@ def test_the_quasi_steady_lump_of_a_reversible_consumer_keeps_a_lumped_reverse_a
     assert step["equation"] == "CO* + O* -> CO2 + 2 *" and step["reversible"] is True
     assert "constraint" not in step
     assert [p["name"] for p in rw.document["free_parameters"]] == \
-        ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "Q4a"]
-    assert rw.removed == ("k_4", "k5", "k_5") and rw.added == ("Q4a", "k_4") and rw.n_removed == 1
+        ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4'", "Q4a"]
+    assert rw.removed == ("k_4", "k5", "k_5") and rw.added == ("Q4a", "k_4'") and rw.n_removed == 1
+    assert step["modified"] == ["reverse"]
     lineage = rw.document["extensions"]["parameter_lineage"]
-    assert lineage["k_4"] == {"kind": "product", "of": ["k_4", "k_5"], "over": ["k5"]}
+    assert lineage["k_4'"] == {"kind": "product", "of": ["k_4", "k_5"], "over": ["k5"]}
     assert lineage["Q4a"] == {"kind": "ratio", "of": ["k_4", "k5"]}
     assert "could not certify" not in rw.derivation
     warm = rw.warm_start({"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
                           "k4": 4.0, "k_4": 4.5, "k5": 3.0, "k_5": 1.0})
-    assert warm["Q4a"] == pytest.approx(1.5) and warm["k_4"] == pytest.approx(4.5 + 1.0 - 3.0)
+    assert warm["Q4a"] == pytest.approx(1.5) and warm["k_4'"] == pytest.approx(4.5 + 1.0 - 3.0)
 
 
 def test_the_reversible_briggs_haldane_child_integrates_and_is_the_fast_intermediate_limit_of_its_parent():
@@ -510,20 +513,23 @@ def _merged_irreversible():
 def test_vanish_on_the_vacancy_is_the_saturated_surface_with_k1_as_the_unit():
     rw = network.apply(_merged_irreversible(), "vanish", ("*",))
     assert rw.removed == ("k1",) and rw.n_removed == 1
-    assert rw.linear == {"k2": {"k2": 1.0, "k1": -1.0}, "k3": {"k3": 1.0, "k1": -1.0}}
+    assert rw.linear == {"k2'": {"k2": 1.0, "k1": -1.0}, "k3'": {"k3": 1.0, "k1": -1.0}}
     q = rw.document["mechanism"]["quasi_steady"]
     assert q[0]["species"] == "*" and q[0]["reference"] == {"step": 1, "direction": "forward"}
     # the closed form a reader expects: the vacancy's balance, linear in w
     (expr,) = rw.eliminated.values()
     assert "k_1*theta_CO_s" in expr and "y_CO" in expr
     lineage = rw.document["extensions"]["parameter_lineage"]
-    assert lineage["k2"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
+    assert lineage["k2'"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
+    # every scaled constant is primed, on its step, and nothing else is
+    marks = {s["name"]: s.get("modified") for s in rw.document["mechanism"]["steps"]}
+    assert marks["S2 O2 adsorption"] == ["forward"] and marks["S1 CO adsorption"] is None
 
 
 def test_vanish_on_o_star_scales_the_quadratic_term_by_the_square_of_its_unit():
     rw = network.apply(_merged_irreversible(), "vanish", ("O*",))
     assert rw.removed == ("k4",)
-    assert rw.linear == {"k_3": {"k_3": 1.0, "k4": -2.0}}
+    assert rw.linear == {"k_3'": {"k_3": 1.0, "k4": -2.0}}
     assert network.vanish_direction(_merged_irreversible(), "O*") == {"k_3": 2.0, "k4": 1.0}
 
 
@@ -534,12 +540,12 @@ def test_two_vanishes_compose_and_the_warm_start_is_the_embedding_point_of_both(
     from tcat_kinetics import mechanism as mech_mod
     from tcat_data import validate_model_spec
 
-    assert mech_mod.from_document(b.document).constant_names == ("k_1", "k2", "k_2", "k3", "k_3")
+    assert mech_mod.from_document(b.document).constant_names == ("k_1", "k2'", "k_2", "k3'", "k_3'")
     assert validate_model_spec(b.document).ok
     par = {"k1": 6.71, "k_1": 0.98, "k2": 5.39, "k_2": 1.07, "k3": 3.89, "k_3": 10.02, "k4": 5.44}
     warm = b.warm_start(a.warm_start(par))
-    assert warm == pytest.approx({"k_1": 0.98, "k2": 5.39 - 6.71, "k_2": 1.07,
-                                  "k3": 3.89 - 6.71, "k_3": 10.02 - 2 * 5.44})
+    assert warm == pytest.approx({"k_1": 0.98, "k2'": 5.39 - 6.71, "k_2": 1.07,
+                                  "k3'": 3.89 - 6.71, "k_3'": 10.02 - 2 * 5.44})
 
 
 def test_a_step_move_on_a_document_with_a_vanished_species_is_refused():
@@ -576,8 +582,8 @@ def test_lineage_composes_across_rungs_to_the_input_specification():
     b = network.apply(a.document, "vanish", ("O*",))
     c = network.apply(b.document, "vanish", ("*",))
     lineage = network.compose_lineage([a.document, b.document, c.document])
-    assert lineage["k_3"] == {"kind": "product", "of": ["k_3"], "over": ["k4", "k4"]}
-    assert lineage["k2"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
+    assert lineage["k_3'"] == {"kind": "product", "of": ["k_3"], "over": ["k4", "k4"]}
+    assert lineage["k2'"] == {"kind": "product", "of": ["k2"], "over": ["k1"]}
     assert lineage["k_1"] == {"kind": "same", "of": ["k_1"]}
     # and it agrees with chaining the rewrites' own warm starts
     par = {"k1": 6.71, "k_1": 0.98, "k2": 5.39, "k_2": 1.07, "k3": 3.89, "k_3": 10.02,

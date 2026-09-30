@@ -180,6 +180,11 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
 
     lumped_reverse = bool(c["reversible"]) and c["reverse_index"] is not None \
         and c["reverse_index"] < parent.n_constants and closure is None
+    rev_name = f"k_{producer}{network.PRIME}"      # k_-p k_-j / k_j: a modified constant
+    marks = (["forward"] if "forward" in (raw_p.get("modified") or ()) else []) \
+        + (["reverse"] if lumped_reverse else [])
+    if marks:
+        merged["modified"] = marks
 
     def child_name(name):
         parsed = network.constant_step(name)
@@ -190,11 +195,11 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
             return None
         if step == producer:
             # the child's k_-p is a DIFFERENT quantity (k_-p k_-j / k_j): added, not renamed
-            return f"k{producer}" if kind == "forward" else None
+            return network._keep_prime(name, f"k{producer}") if kind == "forward" else None
         if step > consumer:
             step -= 1
-        return {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}",
-                "denominator": f"Q{step}{name[-1] if name[-1].isalpha() else ''}"}[kind]
+        return network._keep_prime(name, {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}",
+                "denominator": f"Q{step}{name.rstrip(network.PRIME)[-1] if name.rstrip(network.PRIME)[-1].isalpha() else ''}"}[kind])
 
     renamed, removed = {}, []
     for name in parent.constant_names:
@@ -211,18 +216,18 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
             continue
         e = copy.deepcopy(e); e["name"] = new
         params.append(e)
-        if new == f"k{producer}" and lumped_reverse:
+        if new.rstrip(network.PRIME) == f"k{producer}" and lumped_reverse:
             # packed by the parser right after the forward, BEFORE the denominator constant
             rev_p, rev_c, fwd_c = (declared.get(f"k_{producer}", {}), declared.get(f"k_{consumer}", {}),
                                    declared.get(f"k{consumer}", {}))
-            entry = {"name": f"k_{producer}",
+            entry = {"name": rev_name,
                      "description": f"reverse of the lumped step, k_{producer} k_{consumer} / k{consumer} "
                                     f"of the parent (detailed balance on the Briggs-Haldane numerator)"}
             if all(x.get("bounds") for x in (rev_p, rev_c, fwd_c)):
                 entry["bounds"] = [float(rev_p["bounds"][0]) + float(rev_c["bounds"][0]) - float(fwd_c["bounds"][1]),
                                    float(rev_p["bounds"][1]) + float(rev_c["bounds"][1]) - float(fwd_c["bounds"][0])]
             params.append(entry)
-        if new == f"k{producer}" and q_name:
+        if new.rstrip(network.PRIME) == f"k{producer}" and q_name:
             rev, fwd_c = declared.get(f"k_{producer}", {}), declared.get(f"k{consumer}", {})
             q = {"name": q_name, "description": f"Briggs-Haldane ratio k_{producer}/k{consumer} "
                                                 f"of the parent, from the quasi-steady state of {species}"}
@@ -243,12 +248,12 @@ def qss_lump(document: dict, species: str) -> network.Rewrite:
     child_mech = mech_mod.from_document(child)
     assert network.is_joint(document) or child_mech.constant_names == tuple(e["name"] for e in params), (
         child_mech.constant_names, [e["name"] for e in params])
-    added = ((q_name,) if q_name else ()) + ((f"k_{producer}",) if lumped_reverse else ())
+    added = ((q_name,) if q_name else ()) + ((rev_name,) if lumped_reverse else ())
     lineage = {}
     if q_name:
         lineage[q_name] = {"kind": "ratio", "of": [f"k_{producer}", f"k{consumer}"]}
     if lumped_reverse:
-        lineage[f"k_{producer}"] = {"kind": "product", "of": [f"k_{producer}", f"k_{consumer}"],
+        lineage[rev_name] = {"kind": "product", "of": [f"k_{producer}", f"k_{consumer}"],
                                     "over": [f"k{consumer}"]}
     network.record_lineage(child, renamed, lineage)
 

@@ -54,12 +54,24 @@ from tcat_kinetics import mechanism as mech_mod
 
 MOVES = ("equilibrate", "merge", "lump", "qss", "vanish")
 
-_NAME = re.compile(r"^(k|k_|K|Q)(\d+)([a-z]?)$")
+_NAME = re.compile(r"^(k|k_|K|Q)(\d+)([a-z]?)(')?$")
+
+#: The mark of a constant a reduction has MODIFIED -- a combination of the
+#: parent's under the step's name (PI, 2026-09-29): k2' = k2 / k1.
+PRIME = "'"
+
+
+def _keep_prime(old: str, new: str | None) -> str | None:
+    """A renumbered constant keeps its prime: renumbering is not modification."""
+    if new is None or not old.endswith(PRIME) or new.endswith(PRIME):
+        return new
+    return new + PRIME
 
 
 def constant_step(name: str) -> tuple[int, str] | None:
     """`k3` -> (3, 'forward'); `k_3` -> (3, 'reverse'); `K3` -> (3, 'equilibrium');
-    `Q4a` -> (4, 'denominator')."""
+    `Q4a` -> (4, 'denominator'). A prime (a modified constant, `k2'`) is allowed and
+    does not change the reading."""
     m = _NAME.match(name)
     if not m:
         return None
@@ -157,7 +169,7 @@ def is_joint(document: dict) -> bool:
     return bool(document.get("thermodynamics"))
 
 
-_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+)$")
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+'?)$")
 _PHYSICAL_ADS = re.compile(r"^(dH|dS)_(.+\*)$")
 
 
@@ -555,6 +567,8 @@ def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
                 f"{x_name} quasi-steady",
         "reversible": False,
     }
+    if "forward" in (raw_p.get("modified") or ()):
+        merged["modified"] = ["forward"]           # the merged step keeps the producer's constant
     steps = child["mechanism"]["steps"]
     steps[producer - 1] = merged
     del steps[consumer - 1]
@@ -571,7 +585,8 @@ def merge_steps(document: dict, producer: int, consumer: int) -> Rewrite:
             return None
         if step > consumer:
             step -= 1
-        return {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}"}[kind]
+        return _keep_prime(name, {"forward": f"k{step}", "reverse": f"k_{step}",
+                                  "equilibrium": f"K{step}"}[kind])
 
     renamed = {}
     removed = []
@@ -694,6 +709,7 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
                 f"{x_name} lumped through the equilibrium",
         "reversible": False,
     }
+    merged["modified"] = ["forward"]               # its constant is K_p k_c: modified
     if exponent != sites_left:
         merged["rate_law"] = {
             "site_exponent": exponent,
@@ -706,15 +722,18 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     child["mechanism"]["adsorbates"] = [a for a in child["mechanism"]["adsorbates"]
                                         if a["name"] != x_name]
 
+    lumped = f"k{producer}{PRIME}"
+
     def child_name(name):
         step, kind = constant_step(name)
         if step == consumer:
             return None
         if step == producer:
-            return f"k{producer}" if kind == "equilibrium" else None
+            return lumped if kind == "equilibrium" else None
         if step > consumer:
             step -= 1
-        return {"forward": f"k{step}", "reverse": f"k_{step}", "equilibrium": f"K{step}"}[kind]
+        return _keep_prime(name, {"forward": f"k{step}", "reverse": f"k_{step}",
+                                  "equilibrium": f"K{step}"}[kind])
 
     renamed, removed = {}, []
     for name in parent.constant_names:
@@ -726,7 +745,7 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     removed.append(f"k{consumer}") if f"k{consumer}" not in removed else None
     declared = _declared(document)
     Kp, kc = declared.get(f"K{producer}", {}), declared.get(f"k{consumer}", {})
-    entry = {"name": f"k{producer}",
+    entry = {"name": lumped,
              "description": f"lumped constant: the limit of K{producer} k{consumer}"}
     if Kp.get("bounds") and kc.get("bounds"):
         entry["bounds"] = [float(Kp["bounds"][0]) + float(kc["bounds"][0]),
@@ -757,14 +776,14 @@ def lump_steps(document: dict, producer: int, consumer: int) -> Rewrite:
     if is_joint(document):
         raise ValueError("lump: a joint (thermodynamic) specification has no equilibrated step "
                          "with a free K to lump through; use qss, whose Q -> inf corner is this limit")
-    record_lineage(child, renamed, {f"k{producer}": {"kind": "product",
-                                                     "of": [f"K{producer}", f"k{consumer}"]}})
+    record_lineage(child, renamed, {lumped: {"kind": "product",
+                                             "of": [f"K{producer}", f"k{consumer}"]}})
     derivation = (f"fixed-product limit of the equilibrated step {producer} ({p['name']}) and step "
                   f"{consumer} ({c['name']}): K{producer} -> 0, k{consumer} -> inf at fixed "
                   f"K{producer} k{consumer}; {x_name} removed, one step '{equation}' with rate ~ "
                   f"theta_*^{exponent}; {parent.n_constants} -> {child_mech.n_constants} free constants")
     return Rewrite(move="lump", steps=(producer, consumer), document=child, derivation=derivation,
-                   removed=tuple(removed), added=(f"k{producer}",), renamed=renamed,
+                   removed=tuple(removed), added=(lumped,), renamed=renamed,
                    relations=symbolic_reduction(child)[0])
 
 
@@ -896,9 +915,7 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
 def _structure(document: dict):
     """The document's mechanism with every quasi-steady declaration removed:
     the elementary step structure the thermochemistry is written on."""
-    doc = copy.deepcopy(document)
-    doc["mechanism"].pop("quasi_steady", None)
-    return mech_mod.from_document(doc)
+    return mech_mod.from_document(mech_mod.strip_quasi_steady(document))
 
 
 def _joint_model(document: dict):
@@ -1038,6 +1055,14 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
         name = _term_constant(parent, step, direction)
         if p and name is not None and name != ref_name:
             scaled[name] = p
+    for step, direction in _terms(parent):
+        name = _term_constant(parent, step, direction)
+        if name in scaled:
+            raw = child["mechanism"]["steps"][step["step_number"] - 1]
+            marks = list(raw.get("modified") or [])
+            if direction not in marks:
+                marks.append(direction)
+            raw["modified"] = sorted(marks)
     declared = _declared(document)
     ref_bounds = (declared.get(ref_name) or {}).get("bounds")
     params = []
@@ -1056,6 +1081,7 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
                 entry["bounds"] = [float(lo - p * ref_bounds[1]), float(hi - p * ref_bounds[0])]
             entry["description"] = (f"{entry['name']} / {ref_name}^{p} of the parent "
                                     f"({species} quasi-steady; scaled units)")
+            entry["name"] = entry["name"] if entry["name"].endswith(PRIME) else entry["name"] + PRIME
         params.append(entry)
     child["free_parameters"] = params
     if is_joint(document):
@@ -1072,16 +1098,18 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
                         else f"{species} quasi-steady (theta -> 0)"))
     child_mech = mech_mod.from_document(child)
     renamed = {n: n for n in parent.constant_names if n != ref_name and n not in scaled}
-    linear = {n: {n: 1.0, ref_name: -float(p)} for n, p in scaled.items()}
-    lineage = {n: {"kind": "product", "of": [n], "over": [ref_name] * p} for n, p in scaled.items()}
+    primed = {n: n if n.endswith(PRIME) else n + PRIME for n in scaled}
+    linear = {primed[n]: {n: 1.0, ref_name: -float(p)} for n, p in scaled.items()}
+    lineage = {primed[n]: {"kind": "product", "of": [n], "over": [ref_name] * p}
+               for n, p in scaled.items()}
     record_lineage(child, renamed, lineage)
-    assert set(child_mech.constant_names) == set(renamed) | set(scaled), (
-        "vanish bookkeeping disagrees with the parser's packing")
+    assert set(child_mech.constant_names) == set(renamed) | set(primed.values()), (
+        "vanish bookkeeping disagrees with the parser's packing", child_mech.constant_names)
     derivation = (
         f"quasi-steady limit of {'the vacancy (saturated surface)' if species == '*' else species}: "
         f"every term carrying theta_{species}^p scaled by lambda^p, theta_{species} ~ 1/lambda; "
         f"{ref_name} is the unit of w_{species}, "
-        + (", ".join(f"{n} -> {n}/{ref_name}" + (f"^{p}" if p != 1 else "") for n, p in scaled.items())
+        + (", ".join(f"{primed[n]} = {n}/{ref_name}" + (f"^{p}" if p != 1 else "") for n, p in scaled.items())
            or "no other term scaled")
         + f"; {parent.n_constants} -> {child_mech.n_constants} free constants")
     if removed_joint:
