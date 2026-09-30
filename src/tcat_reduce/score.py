@@ -723,7 +723,7 @@ def _jsonable(value):
 
 # ------------------------------------------------------------ reachability
 
-def _furthest_in_box(p0, d, lo, hi, free=(), gain=None):
+def _furthest_in_box(p0, d, lo, hi, free=(), gain=None, ineq=None):
     """The largest t with p0 + t d + sum_k u_k free_k inside [lo, hi] for SOME u
     (a linear programme), and the point there; None when no t is feasible. The free
     directions are the limit's other removed directions -- a joint species limit
@@ -740,6 +740,10 @@ def _furthest_in_box(p0, d, lo, hi, free=(), gain=None):
     if gain is not None:
         c[1:] = -np.asarray(gain, dtype=float)
     A = np.vstack([F, -F]); b = np.concatenate([hi - p0, p0 - lo])
+    if ineq is not None:
+        # the parent's linear constraints C x >= c along the same line
+        C, cc = ineq
+        A = np.vstack([A, -(C @ F)]); b = np.concatenate([b, C @ p0 - cc])
     res = linprog(c, A_ub=A, b_ub=b, bounds=[(None, None)] * F.shape[1], method="highs")
     if res.status == 3:                                        # unbounded: the box never binds
         return np.inf, None
@@ -793,7 +797,9 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                 elif abs(d[j]) < 1e-12:
                     e = np.zeros(parent.n_params); e[j] = 1.0; fr.append(e)
         g = list(gain or []) + [0.0] * (len(fr) - len(gain or []))
-        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr, g)
+        ineq = ((parent.constraint_A, parent.constraint_b)
+                if getattr(parent, "constraint_A", None) is not None else None)
+        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr, g, ineq)
         if t is None or point is None:
             return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
                     "message": "no point on the limit's directions through the child lies inside the "

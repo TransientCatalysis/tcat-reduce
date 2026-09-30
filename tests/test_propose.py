@@ -299,3 +299,19 @@ def test_the_furthest_point_in_the_box_along_a_limit_uses_the_free_directions():
     assert t is None                                        # coordinate 2 is out, d cannot move it
     t, point = _furthest_in_box(np.array([2.0, 5.0]), np.array([1.0, 0.0]), lo, hi, [np.array([0.0, 1.0])])
     assert t == pytest.approx(8.0) and point[0] == pytest.approx(10.0) and 0.0 <= point[1] <= 1.0
+
+
+def test_the_furthest_point_respects_the_parents_linear_constraints():
+    """A reverse-barrier-like row x0 - x1 >= 0 caps how far the limit can push x0."""
+    import numpy as np
+    from tcat_reduce.score import _furthest_in_box
+    lo, hi = np.array([0.0, 0.0]), np.array([10.0, 10.0])
+    t, _p = _furthest_in_box(np.array([1.0, 3.0]), np.array([0.0, 1.0]), lo, hi,
+                             ineq=(np.array([[1.0, -1.0]]), np.array([0.0])))
+    assert t == pytest.approx(-2.0)          # feasible only BACK along the line (x1 <= x0 = 1)
+    t, _p = _furthest_in_box(np.array([1.0, 3.0]), np.array([1.0, 0.0]), np.array([0.0, 0.0]),
+                             np.array([2.0, 10.0]), ineq=(np.array([[1.0, -1.0]]), np.array([0.0])))
+    assert t is None                         # x0 capped at 2 < x1 = 3: nowhere on the line
+    t, p = _furthest_in_box(np.array([5.0, 1.0]), np.array([0.0, 1.0]), lo, hi,
+                            ineq=(np.array([[1.0, -1.0]]), np.array([0.0])))
+    assert t == pytest.approx(4.0) and p[1] == pytest.approx(5.0)
