@@ -140,10 +140,10 @@ def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") ->
         runs.append(_data.run_from(mech, document, table, dt, observed_species))
     if not runs:
         raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
-    if settings.get("pulses") is not None:
+    if settings.get("start_time") is not None or settings.get("end_time") is not None:
         # the same window the fitter applied, or the parent's residual is recomputed on
         # different data and the evidence check fails for a reason that is not the fit
-        runs = [_data.window_pulses(r, mech.gas, int(settings["pulses"])) for r in runs]
+        runs = [_data.window(r, settings.get("start_time"), settings.get("end_time")) for r in runs]
     return runs, settings
 
 

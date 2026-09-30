@@ -67,7 +67,13 @@ def _theta(model):
 
 
 def _production(model, theta):
-    integrate, production = it.compile_integrator(model.mech)
+    # Backward Euler, named. The limit is a property of the model, and SDIRK2 (the
+    # default since 2026-09-29) shows it too once past the startup: on these runs the
+    # only production is a 3e-7 startup spike, and the first SDIRK2 step after its
+    # backward-Euler first step differs between the O* child and its pushed parent by
+    # 9e-11 absolute (3e-4 of the spike); from row 3 on the gaps are 0.117, 1.8e-3,
+    # 7.3e-6, 5.6e-8 at t = 0, 20, 40, 60 (measured 2026-09-29).
+    integrate, production = it.compile_integrator(model.mech, it.BACKWARD_EULER_SOLVER)
     clean = it.clean_surface(model.mech)
     out = []
     for r, run in enumerate(model.runs):
