@@ -498,6 +498,23 @@ class ScoredCandidate:
         return mech_mod.from_document(self.rewrite.document)
 
 
+def _with_derived(mech, run, log10: dict) -> dict:
+    """The parent's constants BY NAME, with every closure-derived one added under its
+    plain name (`k_4~closure` as `k_4`): a rewrite's warm start may read a reverse
+    that closure derives rather than fits (the Briggs-Haldane lump reads k_-p; on
+    the fully reversible closure spec that is k_-4, and the embedding point raised
+    a KeyError, 2026-09-30)."""
+    if not getattr(mech, "derived_names", ()):
+        return log10
+    from tcat_kinetics import thermo
+    cm = thermo.closure_map(mech, run.temperature_K)
+    full = np.log10(np.asarray(cm.extend_log10(np.asarray([log10[n] for n in mech.constant_names]))))
+    out = dict(log10)
+    for j, name in enumerate(mech.derived_names):
+        out.setdefault(name.split("~")[0], float(full[len(mech.constant_names) + j]))
+    return out
+
+
 def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
                     multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
     """Refit the child warm from the parent and apply the gate."""
@@ -506,7 +523,7 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
     seeds = []
     for i in range(len(evidence.runs)):
-        warm = rewrite.warm_start(evidence.log10[i])
+        warm = rewrite.warm_start(_with_derived(evidence.mech, evidence.runs[i], evidence.log10[i]))
         scored.warm_start.append(warm)
         seeds.append(np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]]))
 
