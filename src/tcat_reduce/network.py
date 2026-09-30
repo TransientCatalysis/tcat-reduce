@@ -842,7 +842,9 @@ def apply(document: dict, move: str, steps: tuple, *, parent_values: dict | None
 def _term_constant(mech, step: dict, direction: str) -> str | None:
     """The parent's constant NAME on one rate term, or None for a unit term."""
     slot = step["forward_index"] if direction == "forward" else step["reverse_index"]
-    return None if slot is None else mech.constant_names[slot]
+    # a closure-DERIVED slot sits after the free constants: it has no free name,
+    # and a limit scales it through closure rather than by renaming
+    return None if slot is None or slot >= len(mech.constant_names) else mech.constant_names[slot]
 
 
 def _terms(mech):
@@ -866,8 +868,17 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
     saturated surface.
     """
     mech = mech_mod.from_document(document)
-    if any(s["constraint"] is not None or s["denominator"] is not None
-           or s["rate_sites"] != s["sites_left"] for s in mech.steps):
+    # Thermodynamic closure is compatible with a species limit: every term
+    # carrying X^p scales by lambda^p, so each step's K scales by lambda to X's net
+    # stoichiometry in that step, and X cancels around the catalytic cycle -- the
+    # product closure fixes is unchanged, and the derived reverse follows in the
+    # child's units (tcat_kinetics.thermo.closure_map). An EQUILIBRATED step or a
+    # rational rate law is still refused.
+    def _plain(s):
+        c = s["constraint"]
+        return (c is None or (c["kind"] == "thermodynamic_closure" and not c.get("equilibrated"))) \
+            and s["denominator"] is None and s["rate_sites"] == s["sites_left"]
+    if not all(_plain(s) for s in mech.steps):
         return []
     already = set(mech.quasi_steady_species)
     others = [q["index"] for q in mech.quasi_steady]
@@ -905,7 +916,8 @@ def vanishable_species(document: dict) -> list[tuple[str, tuple[int, str]]]:
                 continue
         # a term carrying BOTH this species and an existing one must not be an
         # existing reference (its unit constant could not absorb two scales)
-        if any(mech_mod.species_power(step, d, index) and _term_constant(mech, step, d) is None
+        if any(mech_mod.species_power(step, d, index)
+               and (step["forward_index"] if d == "forward" else step["reverse_index"]) is None
                for step, d in _terms(mech)):
             continue
         out.append((name, reference))
