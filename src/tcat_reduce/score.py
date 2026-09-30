@@ -671,7 +671,7 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "multistart": scored.multistart,
         "verdict": scored.verdict,
         "message": scored.message,
-        "reachability": _jsonable(scored.reachability) if scored.reachability else None,
+        "reachability": dict(scored.reachability) if scored.reachability else None,
         "child_spec_id": rw.document["spec_id"],
         "child_n_free_constants": mech_mod.from_document(rw.document).n_constants,
         "relations": list(rw.relations),
