@@ -42,6 +42,19 @@ from tcat_fit import threshold as _threshold
 from .network import Rewrite
 
 LEVEL = 0.95
+#: Evaluations per scoring fit. A candidate starts at the embedding point, where
+#: the child already reproduces the parent's residual in the limit, so the
+#: refit is a local polish; the parent's own budget (300-600) is for cold starts.
+SCORE_MAX_NFEV = 150
+#: The joint scoring budget. A joint candidate starts at the embedding point
+#: by lineage (`joint.warm_start_from_parent`) and a joint residual is three
+#: integrations; measured 5-7 min per candidate WITH the guards at 150. The
+#: PI's instruction (2026-09-28): residual only, ~50 evaluations; the winner is
+#: refitted with the guards on (`refit_with_guards_joint`).
+SCORE_MAX_NFEV_JOINT = 50
+#: Candidates are refitted in separate processes -- JAX on CPU leaves most cores
+#: idle on these small solves, and the candidates are independent.
+SCORE_WORKERS = 4
 #: Random starts beside the embedding seed. ONE, measured: a start costs ~20 s
 #: per run on B29 and a candidate carries the fitter's full post-fit guards, so
 #: three random starts put a rung at an hour; the seed is the start that means
@@ -84,6 +97,27 @@ class ParentEvidence:
         names = list(names or self.mech.constant_names)
         return np.asarray([self.log10[i][n] for n in names] + [self.log10_scale[i]])
 
+    @property
+    def parameter_names(self) -> list[str]:
+        """The per-run parameter space a move's direction is written in."""
+        return list(self.mech.constant_names) + ["log10_scale"]
+
+    def jacobians(self) -> list[np.ndarray]:
+        """The AD Jacobian of each run's residual at the recorded optimum,
+        (n_meas, n_constants + 1). One forward pass per run; cached."""
+        if not hasattr(self, "_jacobians"):
+            import jax
+            import jax.numpy as jnp
+
+            out = []
+            for i, run in enumerate(self.runs):
+                _predict, residual, _newton = _data._make_residual(
+                    self.mech, run, censoring=self.settings.get("censoring", "ignore"),
+                    solver=self.settings.get("solver"))
+                out.append(np.asarray(jax.jacfwd(residual)(jnp.asarray(self.vector(i)))))
+            self._jacobians = out
+        return self._jacobians
+
 
 def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") -> tuple[list, dict]:
     """The fit's runs, from the artifacts and settings its provenance names.
@@ -106,6 +140,10 @@ def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") ->
         runs.append(_data.run_from(mech, document, table, dt, observed_species))
     if not runs:
         raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
+    if settings.get("start_time") is not None or settings.get("end_time") is not None:
+        # the same window the fitter applied, or the parent's residual is recomputed on
+        # different data and the evidence check fails for a reason that is not the fit
+        runs = [_data.window(r, settings.get("start_time"), settings.get("end_time")) for r in runs]
     return runs, settings
 
 
@@ -173,6 +211,239 @@ def evidence_from_results(mech, runs: list, results: list, settings: dict) -> Pa
                           n_eff=n_eff, residual_fns=fns)
 
 
+# ------------------------------------------------------------------ joint fits
+
+@dataclass
+class JointEvidence:
+    """A JOINT (thermodynamically consistent) fit as the parent: one parameter
+    vector over every run, physical names. Same duties as `ParentEvidence`
+    (reproduce the optimum, hold it to the report, carry n_eff per run), a
+    different parameter space -- the reduction removes (prefactor, barrier) and
+    (dH, dS) PAIRS, and an equilibrated step costs nothing but its pair."""
+    mech: object
+    runs: list
+    settings: dict
+    model: object
+    theta: np.ndarray
+    rss_reported: list[float]
+    rss_recomputed: list[float]
+    n_eff: list[float]
+    kind: str = "joint"
+
+    @property
+    def rss_total(self) -> float:
+        return float(sum(self.rss_recomputed))
+
+    @property
+    def n_parameters(self) -> int:
+        return int(self.model.n_params)
+
+    @property
+    def parameter_names(self) -> list[str]:
+        return list(self.model.names)
+
+    def jacobians(self) -> list[np.ndarray]:
+        """The AD Jacobian of the stacked joint residual at theta, as ONE block."""
+        if not hasattr(self, "_jacobians"):
+            import jax
+            import jax.numpy as jnp
+
+            fn = joint_residual_fn(self.model)
+            self._jacobians = [np.asarray(jax.jacfwd(fn)(jnp.asarray(self.theta)))]
+        return self._jacobians
+
+    @property
+    def log10(self) -> list[dict[str, float]]:
+        """The parent's RATE CONSTANTS at each run temperature, by name -- what
+        `Rewrite.warm_start` and the report read; derived slots included."""
+        names = tuple(self.mech.constant_names) + tuple(self.mech.derived_names)
+        out = []
+        for r, run in enumerate(self.runs):
+            k = np.asarray(self.model.log10_constants(
+                np.asarray(self.theta), run.temperature_K, self.model.gas_terms[r]))
+            out.append(dict(zip(names, map(float, k))))
+        return out
+
+    @property
+    def log10_scale(self) -> list[float]:
+        return [float(self.theta[-1])] * len(self.runs)
+
+
+def joint_residual_fn(model):
+    """The stacked joint residual as one JAX function of theta -- the
+    computation `tcat_fit.joint.fit_joint` minimises. Differentiable, so the
+    proposer's Jacobian is one forward pass over it."""
+    import jax.numpy as jnp
+    from tcat_kinetics import integrate as _int
+    from tcat_fit.joint import at_observed
+
+    _integrate, production = model.integrator()
+    clean = _int.clean_surface(model.mech)
+    _, _, _, _, iscale = model.slices()
+    ys = [jnp.asarray(run.y) for run in model.runs]
+    obs = [jnp.asarray(run.observed) for run in model.runs]
+
+    def residual(theta):
+        theta = jnp.asarray(theta)
+        scale = 10.0 ** theta[iscale]
+        parts = []
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            parts.append(at_observed(run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    return residual
+
+
+def joint_residuals(model, theta) -> list[np.ndarray]:
+    """Per-run plain residuals of a joint model at `theta`, split by run."""
+    stacked = np.asarray(joint_residual_fn(model)(np.asarray(theta, dtype=float)))
+    out, pos = [], 0
+    for run in model.runs:
+        m = len(run.observed)
+        out.append(stacked[pos:pos + m])
+        pos += m
+    return out
+
+
+def joint_evidence(mech, runs: list, report: dict, settings: dict) -> JointEvidence:
+    """Recompute the joint parent at its recorded optimum and hold it to the report."""
+    from tcat_kinetics.thermo_model import build_from_spec
+
+    model = build_from_spec(mech, runs, solver=settings.get("solver"))
+    if list(model.names) != list(report.get("parameters", [])):
+        raise EvidenceMismatch(
+            f"the joint report's parameters {report.get('parameters')} are not the model this "
+            f"toolchain builds for {mech.spec_id}: {list(model.names)}")
+    theta = np.asarray(report["theta"], dtype=float)
+    residuals = joint_residuals(model, theta)
+    recomputed = [float(r @ r) for r in residuals]
+    want = float(report["rss"])
+    if not np.isclose(sum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
+        raise EvidenceMismatch(
+            f"the joint parent's residual at its recorded optimum recomputes to {sum(recomputed):.10g} "
+            f"against the reported {want:.10g}; this toolchain does not reproduce the fit it is "
+            "asked to reduce against. Refit the parent under the installed tools and reduce against that.")
+    n_eff = [_threshold.effective_n([r]) for r in residuals]
+    return JointEvidence(mech=mech, runs=runs, settings=settings, model=model, theta=theta,
+                         rss_reported=[want], rss_recomputed=recomputed, n_eff=n_eff)
+
+
+def joint_report(result, model) -> dict:
+    """A joint FitResult as the report the proposer reads on the next rung."""
+    return {"parameters": list(model.names), "theta": [float(v) for v in result.theta],
+            "rss": float(result.rss), "geometry": dict(result.geometry or {}),
+            "jacobian_source": result.jacobian_source,
+            "per_run_r_squared": [float(v) for v in result.per_run_r2]}
+
+
+def joint_verdict(rss: float, certificate, ratio: float, threshold: float) -> tuple[str, str]:
+    """The gate on a joint refit, in one place so a test can read it.
+
+    Certificate first (an unconverged trajectory is not evidence, fragile 47),
+    then the F-form ratio. The optimiser's own `converged` flag is NOT a gate,
+    exactly as on the per-temperature path: a budget-capped fit at an
+    admissible trajectory is a fit, and until 2026-09-29 this rule read
+    `not converged and ratio > 1`, which Python parses as `A or (B and C)` and
+    let an unconverged child through whenever its ratio was below one."""
+    if not np.isfinite(rss):
+        return "refit-inadmissible", "the joint refit's residual is not finite"
+    if certificate is None or not np.isfinite(certificate) or certificate > NEWTON_ADMISSIBLE:
+        return ("refit-inadmissible",
+                f"the joint refit's trajectory is not a solution of the equations "
+                f"(certificate {certificate} against {NEWTON_ADMISSIBLE:g})")
+    if ratio <= threshold:
+        return "accepted", ""
+    return "rejected", ""
+
+
+def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: float = LEVEL,
+                          multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
+    """Refit the child JOINTLY, warm from the parent's joint optimum, and gate it.
+
+    Residual only (`guards=False`), like the per-temperature scorer: the
+    winner is refitted with the guards on by `refit_with_guards_joint`. The
+    gate is the same as the per-temperature one -- the integrator's certificate
+    first (an unconverged trajectory is not evidence, fragile 47), then the
+    F-form threshold. Until 2026-09-29 the joint path checked no certificate,
+    and its verdict line read `not converged and ratio > 1`, which Python
+    parses as `A or (B and C)`: an unconverged child with a ratio below one
+    went on to the gate and could be accepted.
+    """
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint as _joint
+
+    child = mech_mod.from_document(rewrite.document)
+    scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
+    scored.n_eff_total = float(sum(evidence.n_eff))
+    try:
+        child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
+        scored.n_removed = int(evidence.model.n_params - child_model.n_params)
+        scored.dof = max(scored.n_eff_total - evidence.n_parameters, 1.0)
+        scored.threshold = _threshold.f_form_threshold(
+            scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
+        x0 = _joint.warm_start_from_parent(child_model, evidence.model, evidence.theta)
+        scored.warm_start = [dict(zip(child_model.names, map(float, x0)))]
+        result = _joint.fit_joint(child_model, x0, n_multistart=multistart,
+                                  max_nfev=min(int(evidence.settings.get("max_nfev", 600)),
+                                               SCORE_MAX_NFEV_JOINT),
+                                  seed_label=f"{child.spec_id}:reduce", guards=False)
+    except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
+        # the joint fitter refuses non-solutions by raising (fragile 47), which is a
+        # verdict on the candidate, not a failure of the machinery
+        scored.verdict = "refit-inadmissible" if "INADMISSIBLE" in str(exc) else "refit-failed"
+        scored.message = f"{type(exc).__name__}: {exc}"
+        if log:
+            log(f"  {rewrite.move}{rewrite.steps}: joint refit {scored.verdict}: {scored.message}")
+        return scored
+    scored.results = [result]
+    scored.log10_scale = float(result.theta[-1])
+    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.verdict, scored.message = joint_verdict(
+        result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
+    if scored.message:
+        scored.message += f"; {result.message}"
+    if log:
+        log(f"  {rewrite.move}{rewrite.steps}: joint ratio {scored.ratio:.4f} vs threshold "
+            f"{scored.threshold:.4f} -> {scored.verdict} (child {child_model.n_params} parameters)")
+    return scored
+
+
+def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
+                            multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
+    """The joint winner's guarded refit, from its own scored optimum: the
+    geometry the next rung's proposer reads and the report's intervals."""
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint as _joint
+
+    child = mech_mod.from_document(scored.rewrite.document)
+    child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
+    result = _joint.fit_joint(child_model, np.asarray(scored.results[0].theta, dtype=float),
+                              n_multistart=multistart,
+                              max_nfev=int(evidence.settings.get("max_nfev", 600)),
+                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
+    scored.results = [result]
+    scored.log10_scale = float(result.theta[-1])
+    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.verdict, scored.message = joint_verdict(
+        result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
+    return scored
+
+
+def evidence_from_joint_result(child, runs: list, result, settings: dict) -> JointEvidence:
+    """A rung's joint refit as the evidence for the NEXT rung."""
+    from tcat_kinetics.thermo_model import build_from_spec
+
+    model = build_from_spec(child, runs, solver=settings.get("solver"))
+    residuals = joint_residuals(model, result.theta)
+    rss = [float(r @ r) for r in residuals]
+    return JointEvidence(mech=child, runs=runs, settings=settings, model=model,
+                         theta=np.asarray(result.theta, dtype=float), rss_reported=[float(result.rss)],
+                         rss_recomputed=rss, n_eff=[_threshold.effective_n([r]) for r in residuals])
+
+
 def direction_scan(evidence: ParentEvidence, loadings: dict[str, float]) -> dict:
     """RSS ratio at +/-1 and +/-2 decades along a flat direction, per run.
 
@@ -216,12 +487,31 @@ class ScoredCandidate:
     verdict: str = "unscored"
     message: str = ""
     warm_start: list[dict] = field(default_factory=list)
+    #: `reachability`'s verdict on an accepted candidate (None: not tested)
+    reachability: dict = None
     level: float = LEVEL
     multistart: int = SCORE_MULTISTART
 
     @property
     def child(self):
         return mech_mod.from_document(self.rewrite.document)
+
+
+def _with_derived(mech, run, log10: dict) -> dict:
+    """The parent's constants BY NAME, with every closure-derived one added under its
+    plain name (`k_4~closure` as `k_4`): a rewrite's warm start may read a reverse
+    that closure derives rather than fits (the Briggs-Haldane lump reads k_-p; on
+    the fully reversible closure spec that is k_-4, and the embedding point raised
+    a KeyError, 2026-09-30)."""
+    if not getattr(mech, "derived_names", ()):
+        return log10
+    from tcat_kinetics import thermo
+    cm = thermo.closure_map(mech, run.temperature_K)
+    full = np.log10(np.asarray(cm.extend_log10(np.asarray([log10[n] for n in mech.constant_names]))))
+    out = dict(log10)
+    for j, name in enumerate(mech.derived_names):
+        out.setdefault(name.split("~")[0], float(full[len(mech.constant_names) + j]))
+    return out
 
 
 def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
@@ -232,7 +522,7 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored = ScoredCandidate(rewrite=rewrite, level=level, multistart=multistart)
     seeds = []
     for i in range(len(evidence.runs)):
-        warm = rewrite.warm_start(evidence.log10[i])
+        warm = rewrite.warm_start(_with_derived(evidence.mech, evidence.runs[i], evidence.log10[i]))
         scored.warm_start.append(warm)
         seeds.append(np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]]))
 
@@ -243,11 +533,14 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored.threshold = _threshold.f_form_threshold(
         scored.n_eff_total, evidence.n_parameters, n_removed=max(scored.n_removed, 1), level=level)
     try:
+        # Residual only: the guards (audit, rise test, geometry) are what makes a
+        # fit cost 84 s a temperature, and a candidate needs none of them -- the
+        # WINNER is refitted with the guards on before anything reads an interval.
         results, log10_scale = _fit.fit_campaign(
             child, evidence.runs, n_multistart=multistart,
-            max_nfev=int(settings.get("max_nfev", 400)),
+            max_nfev=min(int(settings.get("max_nfev", 400)), SCORE_MAX_NFEV),
             censoring=settings.get("censoring", "ignore"),
-            seeds=seeds, solver=settings.get("solver"))
+            seeds=seeds, solver=settings.get("solver"), guards=False)
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         scored.verdict = "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -274,6 +567,75 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
         log(f"  {rewrite.move}{rewrite.steps}: ratio {scored.ratio:.4f} vs threshold "
             f"{scored.threshold:.4f} -> {scored.verdict}")
     return scored
+
+
+def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
+                      multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
+    """The winner's guarded refit, from its own scored optimum: the evidence a
+    further rung reads (geometry, identifiability) and the report's intervals."""
+    child = scored.child
+    seeds = [np.concatenate([r.log10_k, [scored.log10_scale]]) for r in scored.results]
+    results, log10_scale = _fit.fit_campaign(
+        child, evidence.runs, n_multistart=multistart,
+        max_nfev=int(evidence.settings.get("max_nfev", 400)),
+        censoring=evidence.settings.get("censoring", "ignore"),
+        seeds=seeds, solver=evidence.settings.get("solver"), guards=True)
+    scored.results = list(results)
+    scored.log10_scale = float(log10_scale)
+    scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
+    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    return scored
+
+
+def score_candidates_parallel(rewrites, evidence: ParentEvidence, *, level: float = LEVEL,
+                              multistart: int = SCORE_MULTISTART, workers: int = SCORE_WORKERS,
+                              log=None) -> list[ScoredCandidate]:
+    """`score_candidate` over every rewrite, in worker processes.
+
+    Each worker imports JAX afresh and compiles its own mechanism, which is
+    cheaper than the serial wall time it replaces. Results come back in order.
+    Falls back to serial when a pool cannot be started (a sandboxed runner).
+    """
+    import concurrent.futures as cf
+
+    joint = getattr(evidence, "kind", "") == "joint"
+    serial = score_candidate_joint if joint else score_candidate
+    if workers <= 1 or len(rewrites) <= 1:
+        return [serial(rw, evidence, level=level, multistart=multistart, log=log)
+                for rw in rewrites]
+    if joint:
+        # A JointEvidence is plain data (model arrays, mechanism document, runs).
+        portable = evidence
+    else:
+        # The residual closures are not picklable and a worker rebuilds them; ship
+        # the evidence without them.
+        portable = ParentEvidence(mech=evidence.mech, runs=evidence.runs, settings=evidence.settings,
+                                  log10=evidence.log10, log10_scale=evidence.log10_scale,
+                                  rss_reported=evidence.rss_reported,
+                                  rss_recomputed=evidence.rss_recomputed, n_eff=evidence.n_eff)
+    try:
+        ctx = __import__("multiprocessing").get_context("spawn")
+        with cf.ProcessPoolExecutor(max_workers=min(workers, len(rewrites)), mp_context=ctx) as pool:
+            futures = [pool.submit(_score_in_worker, rw, portable, level, multistart)
+                       for rw in rewrites]
+            scored = [f.result() for f in futures]
+    except Exception as exc:                          # noqa: BLE001 -- serial is always available
+        if log:
+            log(f"  parallel scoring unavailable ({type(exc).__name__}: {exc}); scoring serially")
+        return [serial(rw, evidence, level=level, multistart=multistart, log=log)
+                for rw in rewrites]
+    if log:
+        for s_ in scored:
+            log(f"  {s_.rewrite.move}{s_.rewrite.steps}: ratio {s_.ratio:.4f} vs threshold "
+                f"{s_.threshold:.4f} -> {s_.verdict}" if np.isfinite(s_.ratio)
+                else f"  {s_.rewrite.move}{s_.rewrite.steps}: {s_.verdict}: {s_.message}")
+    return scored
+
+
+def _score_in_worker(rewrite, evidence, level, multistart):
+    if getattr(evidence, "kind", "") == "joint":
+        return score_candidate_joint(rewrite, evidence, level=level, multistart=multistart)
+    return score_candidate(rewrite, evidence, level=level, multistart=multistart)
 
 
 def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: dict,
@@ -306,13 +668,27 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "multistart": scored.multistart,
         "verdict": scored.verdict,
         "message": scored.message,
+        "reachability": dict(scored.reachability) if scored.reachability else None,
         "child_spec_id": rw.document["spec_id"],
         "child_n_free_constants": mech_mod.from_document(rw.document).n_constants,
         "relations": list(rw.relations),
         "eliminated": dict(rw.eliminated),
         "rate_law": dict(rw.rate_law),
     }
-    if scored.results:
+    if scored.results and hasattr(scored.results[0], "theta"):
+        r = scored.results[0]
+        row["child_fit"] = {
+            "kind": "joint",
+            "parameters": list(r.names),
+            "theta": [float(v) for v in r.theta],
+            "stderr": [float(v) for v in r.stderr()],
+            "per_run_r_squared": [float(v) for v in r.per_run_r2],
+            "jacobian_source": r.jacobian_source,
+            "beyond_linearization": [bool(b) for b in r.beyond_linearization],
+            "geometry": r.geometry,
+            "converged": bool(r.converged),
+        }
+    elif scored.results:
         row["child_fit"] = {
             "log10_scale": scored.log10_scale,
             "runs": [{
@@ -340,3 +716,120 @@ def _jsonable(value):
     if isinstance(value, (np.bool_,)):
         return bool(value)
     raise TypeError(f"not JSON serialisable: {type(value).__name__}")
+
+
+# ------------------------------------------------------------ reachability
+
+def _furthest_in_box(p0, d, lo, hi, free=(), gain=None, ineq=None):
+    """The largest t with p0 + t d + sum_k u_k free_k inside [lo, hi] for SOME u
+    (a linear programme), and the point there; None when no t is feasible. The free
+    directions are the limit's other removed directions -- a joint species limit
+    removes an (enthalpy, entropy) pair, and the entropy it lands on is not the
+    limit's to fix."""
+    from scipy.optimize import linprog
+
+    F = np.column_stack([d] + [np.asarray(f, dtype=float) for f in free])
+    lo, hi, p0 = (np.asarray(v, dtype=float) for v in (lo, hi, p0))
+    # maximise the limit's PROGRESS: t, plus gain_k u_k for a free direction that
+    # also advances it (a species limit sends G = H - T S up, so its entropy
+    # direction advances the limit at -T per J/(mol K))
+    c = np.zeros(F.shape[1]); c[0] = -1.0
+    if gain is not None:
+        c[1:] = -np.asarray(gain, dtype=float)
+    A = np.vstack([F, -F]); b = np.concatenate([hi - p0, p0 - lo])
+    if ineq is not None:
+        # the parent's linear constraints C x >= c along the same line
+        C, cc = ineq
+        A = np.vstack([A, -(C @ F)]); b = np.concatenate([b, C @ p0 - cc])
+    res = linprog(c, A_ub=A, b_ub=b, bounds=[(None, None)] * F.shape[1], method="highs")
+    if res.status == 3:                                        # unbounded: the box never binds
+        return np.inf, None
+    if not res.success:
+        return None, None
+    return float(res.x[0]), p0 + F @ res.x
+
+
+def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
+    """Is the child REACHABLE inside the parent's physical box? (PI, 2026-09-30.)
+
+    A limit at infinity leaves the parent's box by construction (a species limit
+    puts the species above the transition state that consumes it; a fast-step
+    limit exceeds its bound). The limit is physical only if the parent, pushed
+    along the limit's direction until the first bound is reached, already
+    reproduces the child: the child's optimum is mapped back to the parent's
+    coordinates (the representative nearest the parent's own optimum), moved
+    along `direction` as far as the box allows, and the parent's residual there
+    is held to the child's with the same F-form threshold the gate uses.
+
+    Returns {"reachable", "ratio" (RSS parent-at-edge / RSS child), "t" (how far
+    along the direction the box allowed), "message"}.
+    """
+    if not direction or not scored.results:
+        return {"reachable": True, "ratio": float("nan"), "t": float("nan"),
+                "message": "no limit direction to test"}
+    joint = getattr(evidence, "kind", None) == "joint"
+    child_mech = mech_mod.from_document(scored.rewrite.document)
+    rss_child = float(sum(scored.rss_child))
+    rss_edge, ts = 0.0, []
+    if joint:
+        from tcat_kinetics.thermo_model import build_from_spec
+
+        parent = evidence.model
+        child = build_from_spec(child_mech, evidence.runs, solver=evidence.settings.get("solver"))
+        theta_c = np.asarray(scored.results[0].theta, dtype=float)
+        d = np.asarray([direction.get(n, 0.0) for n in parent.names], dtype=float)
+        fr = [np.asarray([f.get(n, 0.0) for n in parent.names], dtype=float) for f in free]
+        if child.inner is not None:                      # a landscape child: through the structure
+            s = child.to_structure(theta_c)
+            p0 = np.asarray(parent.from_structure(s) if parent.inner is not None else s, dtype=float)
+        else:
+            # a child in the parent's own coordinates less the removed ones (an
+            # equilibration): the parent's optimum with the shared names set to the
+            # child's values, and every parameter the child lacks free
+            p0 = np.asarray(evidence.theta, dtype=float).copy()
+            cvals = dict(zip(child.names, theta_c))
+            for j, n in enumerate(parent.names):
+                if n in cvals:
+                    p0[j] = cvals[n]
+                elif abs(d[j]) < 1e-12:
+                    e = np.zeros(parent.n_params); e[j] = 1.0; fr.append(e)
+        g = list(gain or []) + [0.0] * (len(fr) - len(gain or []))
+        ineq = ((parent.constraint_A, parent.constraint_b)
+                if getattr(parent, "constraint_A", None) is not None else None)
+        t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr, g, ineq)
+        if t is None or point is None:
+            return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+                    "message": "no point on the limit's directions through the child lies inside the "
+                               "parent's box"}
+        rss_edge = float(sum(float(r @ r) for r in joint_residuals(parent, point)))
+        ts.append(t)
+    else:
+        names = list(evidence.mech.constant_names)
+        kb = _fit.constant_bounds(evidence.mech)
+        d = np.asarray([direction.get(n, 0.0) for n in names], dtype=float)
+        for i, run in enumerate(evidence.runs):
+            def f(P, run=run):
+                warm = scored.rewrite.warm_start(_with_derived(evidence.mech, run, dict(zip(names, P))))
+                return np.asarray([warm[n] for n in child_mech.constant_names], dtype=float)
+            P_opt = np.asarray([evidence.log10[i][n] for n in names], dtype=float)
+            base = f(P_opt)
+            W = np.column_stack([f(P_opt + np.eye(len(names))[j]) - base for j in range(len(names))])
+            theta_c = np.asarray(scored.results[i].log10_k, dtype=float)
+            P0 = P_opt + np.linalg.pinv(W, rcond=1e-10) @ (theta_c - base)
+            t, point = _furthest_in_box(P0, d, kb[:, 0], kb[:, 1])
+            if t is None or point is None:
+                return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+                        "message": f"{run.label}: no point on the limit's line through the child lies "
+                                   "inside the parent's box"}
+            plain = _plain_residual(evidence.mech, run, evidence.settings)
+            r = plain(np.concatenate([point, [scored.results[i].log10_scale]]))
+            rss_edge += float(r @ r)
+            ts.append(t)
+    ratio = rss_edge / rss_child if rss_child > 0 else float("inf")
+    ok = bool(np.isfinite(ratio) and ratio <= scored.threshold)
+    msg = (f"the parent at the edge of its box along the limit (t = {min(ts):.3g}) reproduces the "
+           f"child to a residual ratio {ratio:.4g} against the gate's {scored.threshold:.4g}")
+    if not ok:
+        msg = ("unreachable: " + msg + " -- the child relies on a regime the parent's physical "
+               "bounds exclude")
+    return {"reachable": ok, "ratio": float(ratio), "t": float(min(ts)), "message": msg}

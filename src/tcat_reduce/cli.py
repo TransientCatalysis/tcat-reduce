@@ -135,11 +135,24 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
         raise ToolError(f"input 1 ({ctx.inputs[1]}) has no report.json; is it a fit artifact?")
     report = json.loads((fit_dir / "report.json").read_text(encoding="utf-8"))
     if "runs" not in report:
-        raise ToolError(
-            "input 1 is a joint (thermodynamically consistent) fit; this method reduces "
-            "per-temperature fits, whose per-run geometry is the evidence it reads. The "
-            "joint parameterisation carries an equilibrated step naturally (log10 K from "
-            "the fitted dH, dS) and is a named follow-up.")
+        # a JOINT fit: one geometry over the campaign; its Jacobian audit is the
+        # certificate the per-run path reads per run
+        if "parameters" not in report or "geometry" not in report:
+            raise ToolError(f"input 1 ({ctx.inputs[1]}) is neither a per-temperature nor a joint fit report")
+        if report.get("jacobian_source") in (None, "none"):
+            raise ToolError(
+                "the joint parent fit's Jacobian is unverifiable (jacobian_source 'none'), so its "
+                "flat directions are not evidence; refit the parent anchored on a per-temperature "
+                "fit of a nested mechanism.")
+        # A joint report minted since 2026-09-29 carries the integrator's
+        # certificate; one that does not predates it and is taken as it was.
+        worst = report.get("newton_residual_max")
+        if worst is not None and (not np.isfinite(worst) or worst > NEWTON_ADMISSIBLE):
+            raise ToolError(
+                f"the joint parent fit's trajectory is not a solution of the equations "
+                f"(certificate {worst} against {NEWTON_ADMISSIBLE:g}); a limit of a "
+                "non-solution is not a mechanism. Refit the parent first.")
+        return record, report, None
     for entry in report["runs"]:
         worst = entry.get("newton_residual_max")
         if worst is None or not np.isfinite(worst) or worst > NEWTON_ADMISSIBLE:
@@ -160,6 +173,14 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
     return record, report, ensemble
 
 
+#: The model-spec schema version the rewrites write against (network, qss).
+CHILD_SCHEMA_VERSION = "0.6.0"
+
+
+def _version_tuple(version: str) -> tuple:
+    return tuple(int(p) for p in str(version).split(".")[:3])
+
+
 def _reduce(ctx: RunContext) -> None:
     method = _require_method(ctx)
     parent_document = _read_spec(ctx.input_path(0))
@@ -169,20 +190,23 @@ def _reduce(ctx: RunContext) -> None:
             f"{parent.spec_id} asks for the axially-dispersed bed; this method scores "
             "candidates through the gradientless fitter, whose DAE path is where "
             "quasi-equilibrated steps are integrated today. The bed is a named follow-up.")
-    if spec_thermodynamics(parent) is not None:
+    joint = spec_thermodynamics(parent) is not None
+    record, report, _ensemble = _load_evidence(ctx, parent_document)
+    if joint != ("runs" not in report):
         raise ToolError(
-            f"{parent.spec_id} carries a thermodynamics block (joint fit); see the joint "
-            "refusal on the evidence input.")
-    record, report, ensemble = _load_evidence(ctx, parent_document)
-    ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, {parent.n_constants} free "
-            f"constants; evidence {ctx.inputs[1]} over {len(report['runs'])} runs")
-
+            f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
+            f"evidence is a {'per-temperature' if joint else 'joint'} fit; a reduction is a "
+            "statement about one parameterisation. Reduce against a fit of this specification.")
     runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, "
+            + (f"{len(parent_document.get('free_parameters', []))} physical parameters, joint"
+               if joint else f"{parent.n_constants} free constants")
+            + f"; evidence {ctx.inputs[1]} over {len(runs)} runs")
     try:
-        evidence = score.parent_evidence(parent, runs, report, settings)
+        evidence = (score.joint_evidence if joint else score.parent_evidence)(parent, runs, report, settings)
     except score.EvidenceMismatch as exc:
         raise ToolError(str(exc)) from exc
-    ctx.log("parent residual reproduced on every run; n_eff "
+    ctx.log("parent residual reproduced; n_eff "
             + ", ".join(f"{n:.0f}" for n in evidence.n_eff))
 
     target = ctx.parameters.get("target_parameters")
@@ -191,41 +215,128 @@ def _reduce(ctx: RunContext) -> None:
     document = parent_document
     stop_reason = "one step (no target_parameters)"
     while True:
-        candidates, unsupported = propose.candidates_from_report(document, report, ensemble)
+        # Every move of the grammar, scored by the residual sensitivity of its own
+        # limit direction at the parent's optimum (rotation-invariant over the
+        # null space; the loadings reading is kept for the report only).
+        candidates, ranking, unsupported = propose.candidates_from_evidence(
+            document, evidence, report)
+        ctx.log("move sensitivities (||J d||/||d||/sigma_1; proposed below "
+                f"{propose.SENSITIVITY_CUT}): "
+                + ", ".join(f"{r['move']}{tuple(r['steps'])}={r['sensitivity']:.3g}"
+                            + ("*" if r["proposed"] else "") for r in ranking))
         if not candidates:
             if not rungs:
                 raise ToolError(
-                    "the evidence proposes no candidate this method can act on; the "
-                    f"unsupported limits were: {json.dumps(unsupported)[:600]}")
-            stop_reason = "no candidate proposed from the last accepted rung"
+                    "no move of this method applies to the specification, or none has a "
+                    f"scorable direction; ranking: {json.dumps(ranking)[:600]}")
+            stop_reason = "no move applies to the last accepted rung's child"
             break
         ctx.log(f"{len(candidates)} candidate(s): "
                 + ", ".join(f"{c.move}{c.steps}" for c in candidates))
-        rows, scored_all = [], []
+        rows, rewrites, kept = [], [], []
         for candidate in candidates:
             try:
-                rewrite = network.apply(document, candidate.move, candidate.steps)
+                rewrites.append(network.apply(
+                    document, candidate.move, candidate.steps,
+                    parent_values=(dict(zip(evidence.parameter_names, map(float, evidence.theta)))
+                                   if joint else None)))
+                kept.append(candidate)
             except ValueError as exc:
                 rows.append({"move": candidate.move, "steps": list(candidate.steps),
                              "proposed_from": candidate.proposed_from,
                              "verdict": "rewrite-refused", "message": str(exc)})
                 ctx.log(f"  {candidate.move}{candidate.steps}: rewrite refused: {exc}")
-                continue
-            scan = None
-            if candidate.proposed_from.get("kind") == "flat_direction":
-                scan = score.direction_scan(evidence, candidate.proposed_from["loadings"])
-            scored = score.score_candidate(rewrite, evidence, log=ctx.log)
-            scored_all.append(scored)
-            rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
-                                     direction_scan_result=scan))
+        scored_all = score.score_candidates_parallel(rewrites, evidence, log=ctx.log)
+        # REACHABILITY (PI, 2026-09-30): a limit the gate accepts must be reproduced
+        # by the parent pushed along the limit to the edge of its physical box;
+        # otherwise the child relies on a regime the parent's bounds exclude.
+        def check_reachable(candidate, sc):
+            free, gain = (), None
+            if joint and candidate.move == "vanish":
+                # the entropy direction is free AND advances the limit: G = H - T S goes
+                # up as S goes down, at the campaign's mean inverse temperature
+                free = (network.joint_limit_directions(document, candidate.steps[0])[1],)
+                t_ref = 1.0 / float(np.mean([1.0 / r.temperature_K for r in runs]))
+                gain = (-t_ref / 1000.0,)
+            reach = score.reachability(sc, evidence, candidate.proposed_from.get("direction") or {}, free, gain)
+            sc.reachability = reach
+            ctx.log(f"  {candidate.move}{candidate.steps}: {reach['message']}")
+            if not reach["reachable"]:
+                sc.verdict, sc.message = "unreachable", reach["message"]
+
+        candidate_of = {id(sc): c for c, sc in zip(kept, scored_all)}
+        for candidate, sc in zip(kept, scored_all):
+            if sc.verdict == "accepted":
+                check_reachable(candidate, sc)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
             if not rungs:
                 raise ToolError("no candidate could be refitted; see the log for each failure")
             stop_reason = "no candidate of the last accepted rung could be refitted"
             break
-        best = min(scorable, key=lambda s: s.ratio)
+        # Among candidates the GATE accepted, the one the data is most blind to
+        # (the proposer's sensitivity), not the smallest ratio: between free
+        # limits the ratio differences are the scoring optimiser's noise, and on
+        # the joint ladder "smallest ratio" let an equilibration that blocks every
+        # later species limit win on a fourth-decimal difference. No candidate
+        # accepted: the best ratio, so the rejection minted is the closest one.
+        sensitivity = {id(sc): c.proposed_from.get("sensitivity", float("inf"))
+                       for c, sc in zip(kept, scored_all)}
+        accepted = [sc for sc in scorable if sc.verdict == "accepted"]
+        best = (min(accepted, key=lambda sc: propose.winner_key(
+                    sc.rewrite.move, sensitivity[id(sc)], sc.ratio)) if accepted
+                else min(scorable, key=lambda sc: sc.ratio))
+        if joint:
+            # Same rule as below, on the joint path: the scoring fits are
+            # residual-only since 2026-09-29 (handoff section 3), so the
+            # winner's geometry and intervals come from its guarded refit.
+            try:
+                winner = candidate_of[id(best)]
+                best = score.refit_with_guards_joint(best, evidence)
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted jointly with "
+                        f"guards: ratio {best.ratio:.4f} -> {best.verdict}")
+                if best.verdict == "accepted":
+                    # the guarded refit may reach a better optimum than the scoring
+                    # fit, and a better one is exactly what may lie outside the box
+                    check_reachable(winner, best)
+            except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
+                best.verdict = "refit-inadmissible"
+                best.message = (f"the guarded joint refit of the winner failed: "
+                                f"{type(exc).__name__}: {str(exc)[:400]}")
+                best.results = []
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps}: guarded joint refit "
+                        f"failed -> {best.verdict}: {best.message[:200]}")
+        if not joint:
+            # The winner's intervals and geometry come from a GUARDED refit; the
+            # scoring fits carry none, by design.
+            # A guarded refit that cannot certify its trajectory (fragile 47: the
+            # fitter REFUSES an inadmissible multistart) is a verdict on the
+            # candidate, recorded and minted, never a crash -- measured 2026-09-28
+            # on the closure spec's equilibrate(4), whose derived K4 sits at
+            # 1e14-1e24 and makes the DAE row (K Pf - Pr)/(1 + K) degenerate.
+            try:
+                winner = candidate_of[id(best)]
+                best = score.refit_with_guards(best, evidence)
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
+                        f"ratio {best.ratio:.4f} -> {best.verdict}")
+                if best.verdict == "accepted":
+                    check_reachable(winner, best)
+            except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
+                best.verdict = "refit-inadmissible"
+                best.message = (f"the guarded refit of the winner failed: {type(exc).__name__}: "
+                                f"{str(exc)[:400]}")
+                best.results = []
+                ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps}: guarded refit failed -> "
+                        f"{best.verdict}: {best.message[:200]}")
+        for candidate, scored in zip(kept, scored_all):
+            scan = None
+            if not joint:
+                # the 1-D RSS scan along the MOVE's direction, for the reader
+                scan = score.direction_scan(evidence, candidate.proposed_from["direction"])
+            rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
+                                     direction_scan_result=scan))
         rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
+                      "ranked_moves": ranking,
                       "unsupported_limits": unsupported,
                       "chosen": {"move": best.rewrite.move, "steps": list(best.rewrite.steps),
                                  "verdict": best.verdict, "ratio": best.ratio,
@@ -243,12 +354,21 @@ def _reduce(ctx: RunContext) -> None:
             break
         # The next rung's evidence is this rung's refit: its FitResults carry
         # the geometry the proposer reads, and its residual is the new parent's.
-        evidence = score.evidence_from_results(child, runs, best.results, settings)
-        report = {"runs": [r.as_dict() for r in best.results]}
-        ensemble = None
+        if joint:
+            evidence = score.evidence_from_joint_result(child, runs, best.results[0], settings)
+            report = score.joint_report(best.results[0], evidence.model)
+        else:
+            evidence = score.evidence_from_results(child, runs, best.results, settings)
+            report = {"runs": [r.as_dict() for r in best.results]}
     final = rungs[-1]
     child_document = dict(final["child_document"])
     child_document["derived_from"] = f"art://{ctx.inputs[0]}"
+    # The lineage the anchored refit reads must be relative to the INPUT
+    # specification, which is what `derived_from` names -- not to the last
+    # rung's parent (network.compose_lineage).
+    child_document["extensions"] = dict(child_document.get("extensions") or {})
+    child_document["extensions"]["parameter_lineage"] = network.compose_lineage(
+        [r["child_document"] for r in rungs])
     child_document["derivation"] = (
         "; then ".join(r["candidates"][_chosen_index(r)]["derivation"] for r in rungs)
         if len(rungs) > 1 else final["candidates"][_chosen_index(final)]["derivation"])
@@ -257,6 +377,13 @@ def _reduce(ctx: RunContext) -> None:
 
     from tcat_data import validate_model_spec
 
+    # The rewrites write fields (`quasi_steady`, `modified`, structured rate laws)
+    # that exist from schema CHILD_SCHEMA_VERSION on, so a child declares at least
+    # that version, whatever its parent declared. Found 2026-09-30: the TST
+    # example was still on 0.1.0 and its every species-limit child failed
+    # validation on fields the schema it named did not have.
+    if _version_tuple(child_document.get("schema_version", "0.0.0")) < _version_tuple(CHILD_SCHEMA_VERSION):
+        child_document["schema_version"] = CHILD_SCHEMA_VERSION
     check = validate_model_spec(child_document)
     if not check.ok:
         raise ToolError(f"the reduced specification is not valid:\n{check.render()}")
@@ -273,6 +400,7 @@ def _reduce(ctx: RunContext) -> None:
         json.dumps(child_document, indent=2) + "\n", encoding="utf-8")
     payload = {
         "method": method,
+        "parameterisation": "joint" if joint else "per-temperature",
         "parent_spec_id": parent.spec_id,
         "parent_artifact": ctx.inputs[0],
         "evidence_artifact": ctx.inputs[1],
@@ -307,10 +435,11 @@ REDUCE = Tool(
     name="tcat-reduce",
     prefix="red",
     help="Reduce a mechanism to the parameters its data can support; emits a model-spec.",
-    epilog=("The child is a LIMIT of the parent -- a step quasi-equilibrated, made\n"
-            "irreversible, or merged through a quasi-steady intermediate -- chosen from\n"
-            "the fit's flat directions, refitted warm, and gated by the F-form\n"
-            "likelihood ratio at the effective sample size."),
+    epilog=("The child is a LIMIT of the parent -- a step quasi-equilibrated, an\n"
+            "intermediate quasi-steady (merged, lumped, or Briggs-Haldane) -- chosen\n"
+            "from the fit's flat directions, refitted warm, and gated by the F-form\n"
+            "likelihood ratio at the effective sample size. Nothing is made\n"
+            "irreversible: that limit breaks the cycle constraint (fragile 51)."),
     run=_reduce,
     min_inputs=2,
     max_inputs=2,

@@ -91,10 +91,11 @@ def test_a_parent_whose_jacobian_is_unverifiable_is_refused(store, tmp_path):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
 
 
-def test_a_joint_fit_ensemble_is_refused_with_its_named_follow_up(store, tmp_path):
+def test_a_joint_fit_against_a_per_temperature_spec_is_refused_as_a_parameterisation_mismatch(store, tmp_path):
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]},
-                           "report.json": {"parameters": ["dH_CO*"], "theta": [1.0]}})
-    with pytest.raises(ToolError, match="joint .* fit; this method reduces per-temperature"):
+                           "report.json": {"parameters": ["dH_CO*"], "theta": [1.0], "geometry": {},
+                                           "jacobian_source": "verified"}})
+    with pytest.raises(ToolError, match="has no thermodynamics block but the evidence is a joint"):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
 
 
