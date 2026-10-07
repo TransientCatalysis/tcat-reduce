@@ -125,13 +125,22 @@ def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") ->
     Inputs after the specification are data; an input carrying `report.json`
     and no `dataset.json` was the fit's warm-start anchor and is skipped, as
     the fitter skips it.
+
+    The anchor is a SEED: recorded, but not needed (PI, 2026-10-01). So it is
+    recognised without its bytes when the store lacks it: an absent input minted
+    by the same tool as the evidence fit is that fit's anchor, because a fit takes
+    fits only as anchors, never as data. Any other absent input still fails, since
+    the residual cannot be rebuilt without it (tcat-store-dataerai#16).
     """
     from pathlib import Path
 
     settings = dict(record.get("parameters", {}))
     dt = float(settings.get("dt", 0.05))
+    own_tool = str(record.get("artifact_id", "")).split("-", 1)[0]
     runs = []
     for artifact_id in record["inputs"][1:]:
+        if own_tool and artifact_id.split("-", 1)[0] == own_tool and not store.exists(artifact_id):
+            continue
         directory = Path(store.get(artifact_id))
         if not (directory / "dataset.json").exists() and (directory / "report.json").exists():
             continue
