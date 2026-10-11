@@ -1206,29 +1206,42 @@ def _physical_branch(solutions, theta, y, K):
     one, positive activities and constants -- and keep the one that is positive
     at all of them. The DAE integrator's projected phase makes the same choice
     numerically; the test that compares the two is what holds them together.
+
+    A point at which NO solution is admissible says nothing about which branch is
+    physical and is skipped: random constants can make a quasi-steady balance
+    infeasible there (tcat-reduce#8: the QSS of CO2* after equilibrating step 2
+    has a negative discriminant at one point, so both roots are complex and the
+    old all-points rule refused the real branch too). Admissible means real and
+    in (0, 1], a coverage; without the upper bound the far root of that
+    quadratic (50.9 at one point) passes as "positive". None when no branch, or
+    more than one, survives every informative point.
     """
     import random
 
     rng = random.Random(0)
     points = []
-    for _ in range(4):
+    for _ in range(8):
         cov = {sym: rng.uniform(0.01, 0.2) for sym in theta.values()}
         cov.update({sym: rng.uniform(0.05, 0.9) for sym in y.values()})
         cov.update({sym: 10 ** rng.uniform(-2, 2) for sym in K.values()})
         points.append(cov)
-    for solution in solutions:
-        ok = True
-        for point in points:
-            for expr in solution.values():
-                value = expr.subs(point)
-                try:
-                    if not (value.is_real and float(value) > 0):
-                        ok = False
-                except TypeError:
-                    ok = False
-        if ok:
-            return solution
-    return None
+
+    def admissible(solution, point):
+        for expr in solution.values():
+            value = expr.subs(point)
+            try:
+                if not (value.is_real and 0 < float(value) <= 1):
+                    return False
+            except TypeError:
+                return False
+        return True
+
+    table = [[admissible(s, p) for p in points] for s in solutions]
+    informative = [j for j in range(len(points)) if any(row[j] for row in table)]
+    if not informative:
+        return None
+    survivors = [s for s, row in zip(solutions, table) if all(row[j] for j in informative)]
+    return survivors[0] if len(survivors) == 1 else None
 
 
 def symbolic_reduction(document: dict) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:

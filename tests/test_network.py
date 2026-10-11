@@ -592,3 +592,30 @@ def test_lineage_composes_across_rungs_to_the_input_specification():
     for name, rule in lineage.items():
         value = sum(par[n] for n in rule["of"]) - sum(par[n] for n in rule.get("over", []))
         assert value == pytest.approx(chained[name])
+
+
+CLOSURE = SPECS / "model-spec-co-ox-reversible.json"
+
+
+@pytest.mark.skipif(not CLOSURE.exists(), reason="spec examples not generated")
+def test_qss_after_equilibrating_step_2_takes_the_physical_root_not_a_crash():
+    """tcat-reduce#8: after equilibrate(2), the CO2* balance is quadratic and at one
+    sample point both roots are complex; the branch must still be found (the minus
+    root, the one that vanishes with k4), and the structured law certified."""
+    child = network.apply(json.loads(CLOSURE.read_text("utf-8")), "equilibrate", (2,)).document
+    rw = network.apply(child, "qss", (4, 5))
+    assert rw.document["spec_id"].endswith("-qe2-qss45")
+    assert "- sqrt(" in rw.eliminated["theta_CO2_s"]
+    assert "could not certify" not in rw.derivation
+
+
+def test_physical_branch_skips_points_where_no_root_is_a_coverage_and_refuses_ties():
+    import sympy as sp
+
+    t = sp.Symbol("theta_X", positive=True)
+    k = sp.Symbol("k1", positive=True)
+    # roots k/10 and 10k: on k in [0.01, 100] the first is a coverage wherever any
+    # root is (k <= 10), the second only for k <= 0.1 -- and is refused elsewhere
+    near, far = {t: k / 10}, {t: 10 * k}
+    assert network._physical_branch([far, near], {"X": t}, {}, {1: k}) is near
+    assert network._physical_branch([near, dict(near)], {"X": t}, {}, {1: k}) is None

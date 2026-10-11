@@ -299,6 +299,8 @@ def symbolic_qss(document: dict, species: str):
     if not solutions:
         return f"{sp.sstr(balance)} = 0", {}, {}
     solution = solutions[0] if len(solutions) == 1 else network._physical_branch(solutions, theta, y, k)
+    if solution is None:                    # several roots and no single physical one
+        return f"{sp.sstr(sp.expand(balance))} = 0", {}, {}
     eliminated = {str(theta[species]): sp.sstr(sp.simplify(solution[theta[species]]))}
     law = {name: sp.sstr(sp.simplify(rate.subs(solution)))
            for name, (step, rate) in rates.items()
