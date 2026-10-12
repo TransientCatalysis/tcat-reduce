@@ -421,14 +421,28 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
 
 def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
                             multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
-    """The joint winner's guarded refit, from its own scored optimum: the
-    geometry the next rung's proposer reads and the report's intervals."""
+    """The joint winner's guarded refit: the geometry the next rung's proposer
+    reads and the report's intervals.
+
+    ONE descent from the same warm start the scoring used (the embedding point,
+    `joint.warm_start_from_parent`), at the full budget with the guards on --
+    never a second `least_squares` restarted from the scoring fit's end point.
+    That restart decided notebook 5's rung 2 (tcat-campaign-coox#28,
+    basin-probe-2026-10-11/CLI-REPLAY.md): from the identical scored point,
+    arm64 moved 23 units along a flat direction and stayed in the box (ratio
+    0.99999), x86 walked 266 units into a better basin outside it (0.8737); a
+    single 600-evaluation descent from the warm start gave 0.99999 on both.
+    (`fit_joint`'s own restart-at-winner rounds do not run on these models: they
+    carry linear constraints, and the rounds are skipped there.)"""
     from tcat_kinetics.thermo_model import build_from_spec
     from tcat_fit import joint as _joint
 
     child = mech_mod.from_document(scored.rewrite.document)
     child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
-    result = _joint.fit_joint(child_model, np.asarray(scored.results[0].theta, dtype=float),
+    x0 = (np.asarray([scored.warm_start[0][n] for n in child_model.names], dtype=float)
+          if scored.warm_start else
+          _joint.warm_start_from_parent(child_model, evidence.model, evidence.theta))
+    result = _joint.fit_joint(child_model, x0,
                               n_multistart=multistart,
                               max_nfev=int(evidence.settings.get("max_nfev", 600)),
                               seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
@@ -580,10 +594,21 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
 
 def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
                       multistart: int = SCORE_MULTISTART) -> ScoredCandidate:
-    """The winner's guarded refit, from its own scored optimum: the evidence a
-    further rung reads (geometry, identifiability) and the report's intervals."""
+    """The winner's guarded refit: the evidence a further rung reads (geometry,
+    identifiability) and the report's intervals.
+
+    ONE descent from the scoring's own warm start (the embedding point), at the
+    full budget -- not a second `least_squares` restarted from the scoring fit's
+    end point. A restart re-initialises the trust region at a point the first
+    descent stopped at on `ftol`, and on a ridge spanning >20 decades its first
+    steps depend on the last bits of that point: measured 2026-10-12 on the joint
+    path (tcat-campaign-coox#28, basin-probe-2026-10-11/CLI-REPLAY.md), the
+    restart stayed in the box on arm64 and walked 266 units into another basin on
+    x86, while a single descent from the warm start agreed on both."""
     child = scored.child
-    seeds = [np.concatenate([r.log10_k, [scored.log10_scale]]) for r in scored.results]
+    seeds = [np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]],
+                        dtype=float)
+             for i, warm in enumerate(scored.warm_start)]
     results, log10_scale = _fit.fit_campaign(
         child, evidence.runs, n_multistart=multistart,
         max_nfev=int(evidence.settings.get("max_nfev", 400)),
@@ -758,6 +783,63 @@ def _furthest_in_box(p0, d, lo, hi, free=(), gain=None, ineq=None):
     return float(res.x[0]), p0 + F @ res.x
 
 
+def _box_distance(p0, F, lo, hi, ineq=None, names=None) -> dict:
+    """How far the limit's affine set through the child is from the parent's box.
+
+    A phase-1 linear programme: the smallest summed violation, each parameter's
+    in units of its own box width (and each linear constraint's in its own units),
+    over every point p0 + F x. Reported where `_furthest_in_box` finds no feasible
+    point, so an infeasible limit carries a size and the parameters that leave the
+    box, not a bare `inf`."""
+    from scipy.optimize import linprog
+
+    p0, lo, hi = (np.asarray(v, dtype=float) for v in (p0, lo, hi))
+    F = np.asarray(F, dtype=float)
+    n, k = F.shape
+    width = np.where(np.isfinite(hi - lo) & (hi > lo), hi - lo, 1.0)
+    m = 0 if ineq is None else np.asarray(ineq[0]).shape[0]
+    # variables: x (k, free), u (n, above hi), l (n, below lo), v (m, constraints)
+    c = np.concatenate([np.zeros(k), np.ones(2 * n), np.ones(m)])
+    rows, rhs = [], []
+    # p0 + F x - hi <= width u   and   lo - p0 - F x <= width l
+    rows.append(np.hstack([F, -np.diag(width), np.zeros((n, n)), np.zeros((n, m))]))
+    rhs.append(hi - p0)
+    rows.append(np.hstack([-F, np.zeros((n, n)), -np.diag(width), np.zeros((n, m))]))
+    rhs.append(p0 - lo)
+    if m:
+        C, cc = (np.asarray(v, dtype=float) for v in ineq)
+        # C (p0 + F x) >= cc - v
+        rows.append(np.hstack([-(C @ F), np.zeros((m, 2 * n)), -np.eye(m)]))
+        rhs.append(C @ p0 - cc)
+    bounds = [(None, None)] * k + [(0, None)] * (2 * n + m)
+    res = linprog(c, A_ub=np.vstack(rows), b_ub=np.concatenate(rhs), bounds=bounds, method="highs")
+    if not res.success:
+        return {"computed": False, "message": res.message}
+    u, l = res.x[k:k + n], res.x[k + n:k + 2 * n]
+    v = res.x[k + 2 * n:]
+    frac = np.maximum(u, l)
+    names = list(names) if names is not None else [str(j) for j in range(n)]
+    return {"computed": True,
+            "max_fraction_of_box": float(frac.max(initial=0.0)),
+            "violated": {names[j]: round(float(frac[j]), 6) for j in np.argsort(-frac) if frac[j] > 1e-9},
+            "constraint_violation": float(v.max(initial=0.0)) if m else 0.0}
+
+
+#: A child that fits BETTER than its parent by more than the gate's own margin
+#: means the parent is not an optimum. The F-form gate treats a child within
+#: (threshold - 1) ABOVE the parent's residual as indistinguishable from it; the
+#: same margin BELOW is the smallest improvement this test can tell from noise.
+#: And a REACHABLE child is a point of the parent's own box (the parent pushed to
+#: the edge reproduces it), so the parent's family contains that fit: the parent
+#: fit stopped short of its floor (tcat-campaign-coox#28: reachable children up to
+#: 11 % better than notebook 5's rung-1 parent).
+def parent_not_optimal(scored: ScoredCandidate) -> bool:
+    reach = scored.reachability or {}
+    return bool(reach.get("reachable") and np.isfinite(scored.ratio)
+                and np.isfinite(scored.threshold)
+                and scored.ratio < 1.0 - (scored.threshold - 1.0))
+
+
 def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
     """Is the child REACHABLE inside the parent's physical box? (PI, 2026-09-30.)
 
@@ -807,12 +889,19 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                 if getattr(parent, "constraint_A", None) is not None else None)
         t, point = _furthest_in_box(p0, d, parent.lower, parent.upper, fr, g, ineq)
         if t is None or point is None:
-            return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+            dist = _box_distance(p0, np.column_stack([d] + [np.asarray(f, dtype=float) for f in fr]),
+                                 parent.lower, parent.upper, ineq, parent.names)
+            return {"reachable": False, "ratio": float("inf"), "t": float("nan"), "infeasible": True,
+                    "distance": dist,
                     "message": "no point on the limit's directions through the child lies inside the "
-                               "parent's box"}
+                               "parent's box" + (f" (off by up to {dist['max_fraction_of_box']:.3g} of "
+                               f"a box width: {', '.join(list(dist['violated'])[:4])})"
+                               if dist.get("computed") else "")}
         rss_edge = float(sum(float(r @ r) for r in joint_residuals(parent, point)))
         ts.append(t)
+        parent_point = {"parameters": list(parent.names), "values": [float(v) for v in point]}
     else:
+        parent_points = []
         names = list(evidence.mech.constant_names)
         kb = _fit.constant_bounds(evidence.mech)
         d = np.asarray([direction.get(n, 0.0) for n in names], dtype=float)
@@ -827,9 +916,14 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
             P0 = P_opt + np.linalg.pinv(W, rcond=1e-10) @ (theta_c - base)
             t, point = _furthest_in_box(P0, d, kb[:, 0], kb[:, 1])
             if t is None or point is None:
-                return {"reachable": False, "ratio": float("inf"), "t": float("nan"),
+                dist = _box_distance(P0, d[:, None], kb[:, 0], kb[:, 1], None, names)
+                return {"reachable": False, "ratio": float("inf"), "t": float("nan"), "infeasible": True,
+                        "distance": dist,
                         "message": f"{run.label}: no point on the limit's line through the child lies "
                                    "inside the parent's box"}
+            parent_points.append({"run": run.label, "parameters": list(names) + ["log10_scale"],
+                                  "values": [float(v) for v in point]
+                                  + [float(scored.results[i].log10_scale)]})
             plain = _plain_residual(evidence.mech, run, evidence.settings)
             r = plain(np.concatenate([point, [scored.results[i].log10_scale]]))
             rss_edge += float(r @ r)
@@ -841,4 +935,63 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
     if not ok:
         msg = ("unreachable: " + msg + " -- the child relies on a regime the parent's physical "
                "bounds exclude")
-    return {"reachable": ok, "ratio": float(ratio), "t": float(min(ts)), "message": msg}
+    total = getattr(evidence, "rss_total", None)
+    return {"reachable": ok, "ratio": float(ratio), "t": float(min(ts)), "message": msg,
+            # the parent pushed along the limit to the edge of its box: where a
+            # parent refit starts when the child beats the parent (`parent_not_optimal`)
+            "parent_point": parent_point if joint else parent_points,
+            "parent_rss_ratio": float(rss_edge / total) if total else float("nan")}
+
+
+def in_box_probe(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
+    """The child's in-box basin, for a joint winner whose optimum left the box.
+
+    PI design, 2026-10-11 (tcat-campaign-coox#28): when the winner's reachability
+    LP is infeasible, refit the child ALSO from the in-box embedding point -- the
+    parent's optimum pushed along the limit to the edge of its box, embedded in the
+    child -- as one descent at the full budget, guards off. If that child passes the
+    gate and is reachable while the out-of-box one fits better, the limit is
+    `undetermined`: the data hold one fit inside the parent's physical box and a
+    better one outside it, and which the ladder reports must not be decided by
+    where an optimiser happened to stop. Otherwise it stays `unreachable`.
+    Returns {"verdict", "in_box": {...}, "out_of_box_ratio"}.
+    """
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint as _joint
+
+    parent = evidence.model
+    child = mech_mod.from_document(scored.rewrite.document)
+    child_model = build_from_spec(child, evidence.runs, solver=evidence.settings.get("solver"))
+    d = np.asarray([direction.get(n, 0.0) for n in parent.names], dtype=float)
+    fr = [np.asarray([f.get(n, 0.0) for n in parent.names], dtype=float) for f in free]
+    g = list(gain or []) + [0.0] * (len(fr) - len(gain or []))
+    ineq = ((parent.constraint_A, parent.constraint_b)
+            if getattr(parent, "constraint_A", None) is not None else None)
+    t, p_edge = _furthest_in_box(np.asarray(evidence.theta, dtype=float), d, parent.lower, parent.upper,
+                                 fr, g, ineq)
+    out = {"out_of_box_ratio": float(scored.ratio)}
+    if p_edge is None or not np.isfinite(t):
+        out.update(verdict="unreachable", in_box=None,
+                   message="the parent's own optimum has no in-box point along the limit")
+        return out
+    x0 = _joint.warm_start_from_parent(child_model, parent, p_edge)
+    result = _joint.fit_joint(child_model, x0, n_multistart=1,
+                              max_nfev=int(evidence.settings.get("max_nfev", 600)),
+                              seed_label=f"{child.spec_id}:reduce:in-box", guards=False)
+    probe = ScoredCandidate(rewrite=scored.rewrite, level=scored.level, multistart=1)
+    probe.threshold, probe.n_removed = scored.threshold, scored.n_removed
+    probe.results = [result]
+    probe.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
+    probe.ratio = float(sum(probe.rss_child)) / evidence.rss_total
+    probe.verdict, probe.message = joint_verdict(
+        result.rss, result.newton_residual_max, probe.ratio, probe.threshold)
+    reach = reachability(probe, evidence, direction, free, gain) if probe.verdict == "accepted" else None
+    in_box = {"ratio": probe.ratio, "gate_verdict": probe.verdict,
+              "reachable": bool(reach and reach["reachable"]),
+              "reach_ratio": None if reach is None else reach["ratio"],
+              "child_point": {"parameters": list(child_model.names),
+                              "values": [float(v) for v in result.theta]}}
+    undetermined = (probe.verdict == "accepted" and in_box["reachable"]
+                    and np.isfinite(scored.ratio) and scored.ratio < probe.ratio)
+    out.update(verdict="undetermined" if undetermined else "unreachable", in_box=in_box)
+    return out

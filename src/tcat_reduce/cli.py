@@ -292,7 +292,13 @@ def _reduce(ctx: RunContext) -> None:
         # REACHABILITY (PI, 2026-09-30): a limit the gate accepts must be reproduced
         # by the parent pushed along the limit to the edge of its physical box;
         # otherwise the child relies on a regime the parent's bounds exclude.
-        def check_reachable(candidate, sc):
+        def check_reachable(candidate, sc, probe=False):
+            """Reachability, then the two verdicts it can turn into (tcat-campaign-coox#28,
+            PI 2026-10-12): a REACHABLE child that beats the parent beyond the gate's
+            margin means the parent is not an optimum (`parent-not-optimal`; the
+            campaign refits the parent from `reachability.parent_point`); and, for the
+            joint WINNER (`probe`), an out-of-box optimum is checked against the
+            child's in-box basin (`undetermined` when both pass)."""
             free, gain = (), None
             if joint and candidate.move == "vanish":
                 # the entropy direction is free AND advances the limit: G = H - T S goes
@@ -300,11 +306,32 @@ def _reduce(ctx: RunContext) -> None:
                 free = (network.joint_limit_directions(document, candidate.steps[0])[1],)
                 t_ref = 1.0 / float(np.mean([1.0 / r.temperature_K for r in runs]))
                 gain = (-t_ref / 1000.0,)
-            reach = score.reachability(sc, evidence, candidate.proposed_from.get("direction") or {}, free, gain)
+            direction = candidate.proposed_from.get("direction") or {}
+            reach = score.reachability(sc, evidence, direction, free, gain)
             sc.reachability = reach
             ctx.log(f"  {candidate.move}{candidate.steps}: {reach['message']}")
-            if not reach["reachable"]:
-                sc.verdict, sc.message = "unreachable", reach["message"]
+            if reach["reachable"]:
+                if score.parent_not_optimal(sc):
+                    sc.verdict = "parent-not-optimal"
+                    sc.message = (f"the child is reachable and fits better than the parent (ratio "
+                                  f"{sc.ratio:.4f} < {1 - (sc.threshold - 1):.4f}): the parent is not an "
+                                  "optimum. Refit it from reachability.parent_point before reducing.")
+                    ctx.log(f"  {candidate.move}{candidate.steps}: {sc.message}")
+                return
+            sc.verdict, sc.message = "unreachable", reach["message"]
+            if probe and joint and reach.get("infeasible"):
+                pr = score.in_box_probe(sc, evidence, direction, free, gain)
+                reach["in_box_probe"] = pr
+                ib = pr.get("in_box") or {}
+                ctx.log(f"  {candidate.move}{candidate.steps}: in-box probe -> {pr['verdict']} "
+                        f"(in-box ratio {ib.get('ratio', float('nan')):.4f}, reachable "
+                        f"{ib.get('reachable')}; out-of-box {pr['out_of_box_ratio']:.4f})")
+                if pr["verdict"] == "undetermined":
+                    sc.verdict = "undetermined"
+                    sc.message = ("the child has an in-box fit that passes the gate and is reachable "
+                                  f"(ratio {ib['ratio']:.4f}) and a better one outside the parent's box "
+                                  f"(ratio {sc.ratio:.4f}); which one the ladder reports would be decided "
+                                  "by where an optimiser stopped, so the rung stops here")
 
         candidate_of = {id(sc): c for c, sc in zip(kept, scored_all)}
         for candidate, sc in zip(kept, scored_all):
@@ -325,7 +352,11 @@ def _reduce(ctx: RunContext) -> None:
         sensitivity = {id(sc): c.proposed_from.get("sensitivity", float("inf"))
                        for c, sc in zip(kept, scored_all)}
         accepted = [sc for sc in scorable if sc.verdict == "accepted"]
-        best = (min(accepted, key=lambda sc: propose.winner_key(
+        not_optimal = [sc for sc in scorable if sc.verdict == "parent-not-optimal"]
+        # A parent that a reachable child beats is not an optimum, and every other
+        # verdict of this rung is read against it: that candidate decides the rung.
+        best = (min(not_optimal, key=lambda sc: sc.ratio) if not_optimal
+                else min(accepted, key=lambda sc: propose.winner_key(
                     sc.rewrite.move, sensitivity[id(sc)], sc.ratio)) if accepted
                 else min(scorable, key=lambda sc: sc.ratio))
         if joint:
@@ -340,7 +371,7 @@ def _reduce(ctx: RunContext) -> None:
                 if best.verdict == "accepted":
                     # the guarded refit may reach a better optimum than the scoring
                     # fit, and a better one is exactly what may lie outside the box
-                    check_reachable(winner, best)
+                    check_reachable(winner, best, probe=True)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"
                 best.message = (f"the guarded joint refit of the winner failed: "
@@ -361,7 +392,8 @@ def _reduce(ctx: RunContext) -> None:
                 best = score.refit_with_guards(best, evidence)
                 ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
                         f"ratio {best.ratio:.4f} -> {best.verdict}")
-                if best.verdict == "accepted":
+                if best.verdict in ("accepted", "parent-not-optimal"):
+                    best.verdict = "accepted"          # re-judged on the guarded refit
                     check_reachable(winner, best)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"
@@ -382,7 +414,11 @@ def _reduce(ctx: RunContext) -> None:
                       "unsupported_limits": unsupported,
                       "chosen": {"move": best.rewrite.move, "steps": list(best.rewrite.steps),
                                  "verdict": best.verdict, "ratio": best.ratio,
-                                 "threshold": best.threshold},
+                                 "threshold": best.threshold,
+                                 # parent-not-optimal: `parent_point` is where the parent is
+                                 # refitted from; undetermined: `in_box_probe` holds both fits
+                                 "reachability": dict(best.reachability)
+                                 if best.reachability else None},
                       "child_document": best.rewrite.document})
         document = best.rewrite.document
         child = best.child
