@@ -14,6 +14,16 @@ reduction is still a result; how much was lost is the number a reader needs.
 
 Refusals live at RUN time so that `--dry-run` computes an id for any
 parameter value, which is what `tcat-conform` probes.
+
+PARENT QUALITY (PI, 2026-10-11; tcat-campaign-coox#29). A reduction is a
+statement about a fit that is an optimum, so a parent whose fit is not one is
+refused by name before any candidate is scored: any run with R2 below
+`PARENT_R2_MIN`, or a first-order optimality above `PARENT_OPTIMALITY_MAX`.
+Measured on the five B29 runs cold-started from `multistart=10`, run 4 (210 C)
+reached R2 = -0.21 and the ladder then accepted rungs relative to that non-fit.
+The optimiser's `converged` flag is deliberately NOT the gate (a budget-capped
+fit at an admissible trajectory is a fit; see `score.joint_verdict`); the
+number is. A report that predates the fields is taken as it was, with a note.
 """
 
 from __future__ import annotations
@@ -39,6 +49,15 @@ from . import network, propose, score
 SPOKE = "tcat-reduce"
 METHOD = "limit-ladder"
 REGISTRY = "reduction-methods"
+
+#: A parent run fitting worse than this is not an optimum to take limits of
+#: (B29 cold starts: run 4 at -0.21 is refused; run 1 at 0.861 is not).
+PARENT_R2_MIN = 0.8
+#: scipy's first-order optimality (scaled gradient infinity norm) at the parent's
+#: optimum. Notebook 5 claims <= 1e-6 on a per-temperature parent; the joint
+#: parent of record on x86 sits at 1.5e-7, so a tighter floor would refuse the
+#: joint ladder of record for a last-decade difference the gate is not about.
+PARENT_OPTIMALITY_MAX = 1e-6
 
 
 def _reduce_arguments(p: argparse.ArgumentParser) -> None:
@@ -117,6 +136,25 @@ def _require_method(ctx: RunContext) -> str:
     return method
 
 
+def _parent_quality(ctx: RunContext, label: str, r_squared, optimality) -> None:
+    """Refuse a parent that is not an optimum (module docstring, PARENT QUALITY)."""
+    advice = ("a reduction is a statement about a fit that is an optimum; refit the parent "
+              "(seed it from a neighbouring temperature) before reducing")
+    if r_squared is None:
+        ctx.log(f"  {label}: the parent report carries no R2; the quality gate is not applied")
+    elif not np.isfinite(r_squared) or r_squared < PARENT_R2_MIN:
+        raise ToolError(
+            f"the parent fit on {label} is not an optimum to reduce: R2 {r_squared:.4g} is below "
+            f"{PARENT_R2_MIN:g}; {advice}")
+    if optimality is None:
+        ctx.log(f"  {label}: the parent report carries no first-order optimality; the quality "
+                "gate is not applied")
+    elif not np.isfinite(optimality) or optimality > PARENT_OPTIMALITY_MAX:
+        raise ToolError(
+            f"the parent fit on {label} did not converge: first-order optimality {optimality:.3g} "
+            f"is above {PARENT_OPTIMALITY_MAX:g}; {advice}")
+
+
 def _load_evidence(ctx: RunContext, parent_document: dict):
     """The fit artifact, checked to be a per-temperature fit OF input 0."""
     fit_dir = ctx.input_path(1)
@@ -152,6 +190,9 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
                 f"the joint parent fit's trajectory is not a solution of the equations "
                 f"(certificate {worst} against {NEWTON_ADMISSIBLE:g}); a limit of a "
                 "non-solution is not a mechanism. Refit the parent first.")
+        r2 = report.get("per_run_r_squared")
+        _parent_quality(ctx, "the joint fit",
+                        float(np.mean(r2)) if r2 else None, report.get("optimality"))
         return record, report, None
     for entry in report["runs"]:
         worst = entry.get("newton_residual_max")
@@ -167,6 +208,7 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
                 "landscape that is the signature of a cold multistart landing off any basin "
                 "(R2 below zero, every column refused): anchor the fit on the optimum of a "
                 "mechanism it nests (`tcat-fit ... --in <nested fit>`) and reduce that.")
+        _parent_quality(ctx, str(entry.get("label")), entry.get("r_squared"), entry.get("optimality"))
     ensemble = None
     if (fit_dir / "ensemble.json").exists():
         ensemble = json.loads((fit_dir / "ensemble.json").read_text(encoding="utf-8"))
