@@ -495,6 +495,59 @@ def _reduce(ctx: RunContext) -> None:
     }
     (ctx.workdir / "reduce-report.json").write_text(
         json.dumps(payload, indent=2, default=score._jsonable) + "\n", encoding="utf-8")
+    seed = parent_seed_document(rungs, runs, ctx.inputs[0])
+    if seed is not None:
+        (ctx.workdir / PARENT_SEED_FILE).write_text(
+            json.dumps(seed, indent=2) + "\n", encoding="utf-8")
+        ctx.log(f"the parent is not an optimum: {PARENT_SEED_FILE} carries the point to refit "
+                f"{seed['seed_of']} from (pass this artifact to tcat-fit as its parent seed)")
+
+
+#: Written beside reduce-report.json when the ladder stops `parent-not-optimal`.
+PARENT_SEED_FILE = "parent-seed.json"
+
+
+def parent_seed_document(rungs: list, runs: list, input_spec_artifact: str) -> dict | None:
+    """The point to refit a non-optimal parent from, as tcat-fit reads an anchor.
+
+    Contract 0.8.0 (tcat-campaign-coox#28; PI, 2026-10-12): a rung stops
+    `parent-not-optimal` when a reachable child fits better than the parent, and
+    `reachability.parent_point` is the parent pushed along the limit to the edge
+    of its box. tcat-fit takes this artifact as its `parent_seed` input, so the
+    refit's provenance cites the rung that found the point. The document has the
+    SHAPE of a fit report's anchor, so tcat-fit reads it with the anchor's own
+    code: joint, `parameters`/`theta` in the parent's coordinates; per
+    temperature, `runs[]` with `temperature_K`, `constants`, `log10_k` and
+    `log10_scale`. `seed_of` is the parent's spec_id; `seed_of_artifact` its
+    artifact id when the rung's parent is this tool's input (rung 1). None for
+    any other verdict.
+    """
+    if not rungs:
+        return None
+    final = rungs[-1]
+    chosen = final.get("chosen") or {}
+    point = (chosen.get("reachability") or {}).get("parent_point")
+    if chosen.get("verdict") != "parent-not-optimal" or not point:
+        return None
+    doc = {"kind": "parent-seed", "seed_of": final["parent_spec_id"],
+           "from_rung": len(rungs), "move": chosen.get("move"), "steps": chosen.get("steps"),
+           "child_ratio": chosen.get("ratio"), "threshold": chosen.get("threshold")}
+    if len(rungs) == 1:
+        doc["seed_of_artifact"] = input_spec_artifact
+    if isinstance(point, dict):                                   # joint
+        doc["parameters"] = list(point["parameters"])
+        doc["theta"] = [float(v) for v in point["values"]]
+        return doc
+    temperature = {r.label: float(r.temperature_K) for r in runs}
+    doc["runs"] = []
+    for entry in point:
+        names, values = list(entry["parameters"]), [float(v) for v in entry["values"]]
+        if names[-1] != "log10_scale":
+            raise ValueError(f"a per-temperature parent point ends in {names[-1]!r}, not log10_scale")
+        doc["runs"].append({"label": entry["run"], "temperature_K": temperature[entry["run"]],
+                            "constants": names[:-1], "log10_k": values[:-1],
+                            "log10_scale": values[-1]})
+    return doc
 
 
 def _chosen_index(rung: dict) -> int:
