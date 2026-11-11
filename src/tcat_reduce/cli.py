@@ -15,12 +15,12 @@ reduction is still a result; how much was lost is the number a reader needs.
 Refusals live at RUN time so that `--dry-run` computes an id for any
 parameter value, which is what `tcat-conform` probes.
 
-PARENT QUALITY (PI, 2026-10-11; tcat-campaign-coox#29). A reduction is a
+PARENT QUALITY (PI, 2026-10-11). A reduction is a
 statement about a fit that is an optimum, so a parent whose fit is not one is
 refused by name before any candidate is scored: any run with R2 below
 `PARENT_R2_MIN`, or a first-order optimality above `PARENT_OPTIMALITY_MAX`.
-Measured on the five B29 runs cold-started from `multistart=10`, run 4 (210 C)
-reached R2 = -0.21 and the ladder then accepted rungs relative to that non-fit.
+Measured on a set of real PRBS runs cold-started from a multistart, one run
+reached a NEGATIVE R2 and the ladder then accepted rungs relative to that non-fit.
 The optimiser's `converged` flag is deliberately NOT the gate (a budget-capped
 fit at an admissible trajectory is a fit; see `score.joint_verdict`); the
 number is. A report that predates the fields is taken as it was, with a note.
@@ -51,12 +51,13 @@ METHOD = "limit-ladder"
 REGISTRY = "reduction-methods"
 
 #: A parent run fitting worse than this is not an optimum to take limits of
-#: (B29 cold starts: run 4 at -0.21 is refused; run 1 at 0.861 is not).
+#: (on measured cold starts it refuses the run that did not fit and keeps the
+#: weakest one that did).
 PARENT_R2_MIN = 0.8
 #: scipy's first-order optimality (scaled gradient infinity norm) at the parent's
-#: optimum. Notebook 5 claims <= 1e-6 on a per-temperature parent; the joint
-#: parent of record on x86 sits at 1.5e-7, so a tighter floor would refuse the
-#: joint ladder of record for a last-decade difference the gate is not about.
+#: optimum. A converged per-temperature parent sits below this, and a joint
+#: parent within a decade of it, so a tighter floor would refuse a joint ladder
+#: for a last-decade difference the gate is not about.
 PARENT_OPTIMALITY_MAX = 1e-6
 
 
@@ -78,7 +79,7 @@ def _reduce_hashed(args, params: dict) -> dict:
     time, not here: a dry run must still compute an id. `target_parameters`
     bounds the answer. `step_tolerance` is declared hashed and is READ by the
     geodesic method alone; under `limit-ladder` a value would be hashed and
-    ignored, which fragile 47 forbids, so the run refuses it.
+    ignored, which the hashed-parameter rule forbids, so the run refuses it.
     """
     out = dict(params)
     if args.method is not None:
@@ -293,8 +294,8 @@ def _reduce(ctx: RunContext) -> None:
         # by the parent pushed along the limit to the edge of its physical box;
         # otherwise the child relies on a regime the parent's bounds exclude.
         def check_reachable(candidate, sc, probe=False):
-            """Reachability, then the two verdicts it can turn into (tcat-campaign-coox#28,
-            PI 2026-10-12): a REACHABLE child that beats the parent beyond the gate's
+            """Reachability, then the two verdicts it can turn into
+            (PI 2026-10-12): a REACHABLE child that beats the parent beyond the gate's
             margin means the parent is not an optimum (`parent-not-optimal`; the
             campaign refits the parent from `reachability.parent_point`); and, for the
             joint WINNER (`probe`), an out-of-box optimum is checked against the
@@ -382,11 +383,11 @@ def _reduce(ctx: RunContext) -> None:
         if not joint:
             # The winner's intervals and geometry come from a GUARDED refit; the
             # scoring fits carry none, by design.
-            # A guarded refit that cannot certify its trajectory (fragile 47: the
-            # fitter REFUSES an inadmissible multistart) is a verdict on the
-            # candidate, recorded and minted, never a crash -- measured 2026-09-28
-            # on the closure spec's equilibrate(4), whose derived K4 sits at
-            # 1e14-1e24 and makes the DAE row (K Pf - Pr)/(1 + K) degenerate.
+            # A guarded refit that cannot certify its trajectory (the fitter
+            # REFUSES an inadmissible multistart) is a verdict on the candidate,
+            # recorded and minted, never a crash -- met on a closure spec's
+            # equilibrate move, whose derived K is so large that the DAE row
+            # (K Pf - Pr)/(1 + K) goes degenerate.
             try:
                 winner = candidate_of[id(best)]
                 best = score.refit_with_guards(best, evidence)
@@ -510,7 +511,7 @@ PARENT_SEED_FILE = "parent-seed.json"
 def parent_seed_document(rungs: list, runs: list, input_spec_artifact: str) -> dict | None:
     """The point to refit a non-optimal parent from, as tcat-fit reads an anchor.
 
-    Contract 0.8.0 (tcat-campaign-coox#28; PI, 2026-10-12): a rung stops
+    Contract 0.8.0 (PI, 2026-10-12): a rung stops
     `parent-not-optimal` when a reachable child fits better than the parent, and
     `reachability.parent_point` is the parent pushed along the limit to the edge
     of its box. tcat-fit takes this artifact as its `parent_seed` input, so the

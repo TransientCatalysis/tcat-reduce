@@ -23,7 +23,7 @@ they are not quite; the per-run ratios are carried so a reader can disagree.
 
 `LEVEL` and `SCORE_MULTISTART` are constants of the `limit-ladder` method: a
 different level or budget is a different procedure, and would be a different
-registry name (CLAUDE.md fragile 22).
+registry name.
 """
 
 from __future__ import annotations
@@ -48,18 +48,18 @@ LEVEL = 0.95
 SCORE_MAX_NFEV = 150
 #: The joint scoring budget. A joint candidate starts at the embedding point
 #: by lineage (`joint.warm_start_from_parent`) and a joint residual is three
-#: integrations; measured 5-7 min per candidate WITH the guards at 150. The
+#: integrations; measured at minutes per candidate WITH the guards at 150. The
 #: PI's instruction (2026-09-28): residual only, ~50 evaluations; the winner is
 #: refitted with the guards on (`refit_with_guards_joint`).
 SCORE_MAX_NFEV_JOINT = 50
 #: Candidates are refitted in separate processes -- JAX on CPU leaves most cores
 #: idle on these small solves, and the candidates are independent.
 SCORE_WORKERS = 4
-#: Random starts beside the embedding seed. ONE, measured: a start costs ~20 s
-#: per run on B29 and a candidate carries the fitter's full post-fit guards, so
-#: three random starts put a rung at an hour; the seed is the start that means
-#: something (the child at the parent's optimum) and the random one is the guard
-#: against its basin.
+#: Random starts beside the embedding seed. ONE, measured: a start costs tens
+#: of seconds per run on real data and a candidate carries the fitter's full
+#: post-fit guards, so three random starts put a rung at an hour; the seed is
+#: the start that means something (the child at the parent's optimum) and the
+#: random one is the guard against its basin.
 SCORE_MULTISTART = 1
 #: The recomputed parent RSS must agree with the reported one to this relative
 #: tolerance. The reported value was computed by the same integrator at the same
@@ -130,7 +130,7 @@ def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") ->
     recognised without its bytes when the store lacks it: an absent input minted
     by the same tool as the evidence fit is that fit's anchor, because a fit takes
     fits only as anchors, never as data. Any other absent input still fails, since
-    the residual cannot be rebuilt without it (tcat-store-dataerai#16).
+    the residual cannot be rebuilt without it.
     """
     from pathlib import Path
 
@@ -349,7 +349,7 @@ def joint_report(result, model) -> dict:
 def joint_verdict(rss: float, certificate, ratio: float, threshold: float) -> tuple[str, str]:
     """The gate on a joint refit, in one place so a test can read it.
 
-    Certificate first (an unconverged trajectory is not evidence, fragile 47),
+    Certificate first (an unconverged trajectory is not evidence),
     then the F-form ratio. The optimiser's own `converged` flag is NOT a gate,
     exactly as on the per-temperature path: a budget-capped fit at an
     admissible trajectory is a fit, and until 2026-09-29 this rule read
@@ -373,7 +373,7 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
     Residual only (`guards=False`), like the per-temperature scorer: the
     winner is refitted with the guards on by `refit_with_guards_joint`. The
     gate is the same as the per-temperature one -- the integrator's certificate
-    first (an unconverged trajectory is not evidence, fragile 47), then the
+    first (an unconverged trajectory is not evidence), then the
     F-form threshold. Until 2026-09-29 the joint path checked no certificate,
     and its verdict line read `not converged and ratio > 1`, which Python
     parses as `A or (B and C)`: an unconverged child with a ratio below one
@@ -398,7 +398,7 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
                                                SCORE_MAX_NFEV_JOINT),
                                   seed_label=f"{child.spec_id}:reduce", guards=False)
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
-        # the joint fitter refuses non-solutions by raising (fragile 47), which is a
+        # the joint fitter refuses non-solutions by raising, which is a
         # verdict on the candidate, not a failure of the machinery
         scored.verdict = "refit-inadmissible" if "INADMISSIBLE" in str(exc) else "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -427,11 +427,11 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
     ONE descent from the same warm start the scoring used (the embedding point,
     `joint.warm_start_from_parent`), at the full budget with the guards on --
     never a second `least_squares` restarted from the scoring fit's end point.
-    That restart decided notebook 5's rung 2 (tcat-campaign-coox#28,
-    basin-probe-2026-10-11/CLI-REPLAY.md): from the identical scored point,
-    arm64 moved 23 units along a flat direction and stayed in the box (ratio
-    0.99999), x86 walked 266 units into a better basin outside it (0.8737); a
-    single 600-evaluation descent from the warm start gave 0.99999 on both.
+    That restart once decided a rung by platform: from the identical scored
+    point, arm64 moved a short way along a flat direction and stayed in the
+    box, x86 walked an order of magnitude further into a better basin outside
+    it; a single full-budget descent from the warm start gave the same answer on
+    both.
     (`fit_joint`'s own restart-at-winner rounds do not run on these models: they
     carry linear constraints, and the rounds are skipped there.)"""
     from tcat_kinetics.thermo_model import build_from_spec
@@ -602,9 +602,8 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
     end point. A restart re-initialises the trust region at a point the first
     descent stopped at on `ftol`, and on a ridge spanning >20 decades its first
     steps depend on the last bits of that point: measured 2026-10-12 on the joint
-    path (tcat-campaign-coox#28, basin-probe-2026-10-11/CLI-REPLAY.md), the
-    restart stayed in the box on arm64 and walked 266 units into another basin on
-    x86, while a single descent from the warm start agreed on both."""
+    path, the restart stayed in the box on arm64 and walked far into another
+    basin on x86, while a single descent from the warm start agreed on both."""
     child = scored.child
     seeds = [np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]],
                         dtype=float)
@@ -674,7 +673,7 @@ def _score_in_worker(rewrite, evidence, level, multistart):
 
 def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: dict,
            direction_scan_result: dict | None) -> dict:
-    """One report row, READ from the objects (CLAUDE.md fragile 48)."""
+    """One report row, READ from the objects, never stamped as literals."""
     rw = scored.rewrite
     row = {
         "move": rw.move,
@@ -831,8 +830,8 @@ def _box_distance(p0, F, lo, hi, ineq=None, names=None) -> dict:
 #: same margin BELOW is the smallest improvement this test can tell from noise.
 #: And a REACHABLE child is a point of the parent's own box (the parent pushed to
 #: the edge reproduces it), so the parent's family contains that fit: the parent
-#: fit stopped short of its floor (tcat-campaign-coox#28: reachable children up to
-#: 11 % better than notebook 5's rung-1 parent).
+#: fit stopped short of its floor (met on measured data: reachable children
+#: clearly better than the parent they were limits of).
 def parent_not_optimal(scored: ScoredCandidate) -> bool:
     reach = scored.reachability or {}
     return bool(reach.get("reachable") and np.isfinite(scored.ratio)
@@ -946,7 +945,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
 def in_box_probe(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
     """The child's in-box basin, for a joint winner whose optimum left the box.
 
-    PI design, 2026-10-11 (tcat-campaign-coox#28): when the winner's reachability
+    PI design, 2026-10-11: when the winner's reachability
     LP is infeasible, refit the child ALSO from the in-box embedding point -- the
     parent's optimum pushed along the limit to the edge of its box, embedded in the
     child -- as one descent at the full budget, guards off. If that child passes the

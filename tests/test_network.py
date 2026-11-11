@@ -185,7 +185,7 @@ def test_apply_dispatches_by_move_name_and_refuses_an_unknown_one():
 # ---------------------------------------------------------------- lump (cross-step)
 
 def _rung3():
-    """The notebook's rung-3 mechanism: S4 equilibrated, S2 and S5 irreversible."""
+    """A mid-ladder mechanism: S4 equilibrated, S2 and S5 irreversible."""
     doc = network.equilibrate(_parent(), 4).document
     doc = network.make_irreversible(doc, 2).document
     return network.make_irreversible(doc, 5).document
@@ -237,7 +237,7 @@ def test_the_lumped_child_validates_against_the_data_standard():
 
 
 def test_an_equilibrated_producer_is_lumpable_and_never_mergeable():
-    """Found on the notebook's rung 4: `merge(4, 5)` was proposed on a mechanism whose
+    """Found on a measured ladder: `merge(4, 5)` was proposed on a mechanism whose
     S4 is equilibrated (no forward constant to keep), and the rewrite's renumbering
     disagreed with the parser. That intermediate is `lump`'s case."""
     doc = _rung3()
@@ -467,7 +467,7 @@ def test_equilibrating_a_briggs_haldane_step_removes_its_dead_denominator_consta
     holds whatever Q is: equilibrating it is a valid limit (PI, 2026-09-29) and
     the rate law then describes nothing. Until this test the block stayed and
     the parser packed Q as a free constant no row read -- a dead parameter
-    counted against the F-gate (notebook 5, joint rung 3)."""
+    counted against the F-gate (found on a joint ladder)."""
     from tcat_kinetics import mechanism as mech_mod
     from tcat_reduce import qss
 

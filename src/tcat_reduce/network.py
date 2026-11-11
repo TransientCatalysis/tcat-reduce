@@ -229,10 +229,10 @@ def record_lineage(child: dict, renamed: dict, added: dict) -> None:
 
     Unhashed (extensions is the designated prose slot) and ignored by
     validation; read by `tcat-fit`'s anchor seeding so a child starts at the
-    EMBEDDING POINT under any move. Found necessary on the notebook's rung 4: a
-    lumped constant (K4 k5) had no rule, was seeded at its lower bound, and the
-    anchored refit landed at R2 -0.5 while the tool's own scoring fit sat at
-    the parent's residual.
+    EMBEDDING POINT under any move. Found necessary on a measured ladder: a
+    lumped constant had no rule, was seeded at its lower bound, and the
+    anchored refit landed at a negative R2 while the tool's own scoring fit sat
+    at the parent's residual.
     """
     lineage = {}
     for parent_name, child_name in renamed.items():
@@ -416,7 +416,7 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     # holds whatever Q is) -- and the rate law then describes nothing. Until
     # this fix the block stayed and the parser packed its Q as a free constant
     # that no row read: a dead parameter, counted against the F-gate and
-    # fitted to noise (notebook 5, joint rung 3). The block goes, and its
+    # fitted to noise (found on a joint ladder). The block goes, and its
     # constants with it: three parameters -> one K.
     rate_law = child["mechanism"]["steps"][i - 1].pop("rate_law", None) or {}
     dead_q = [t["constant"] for t in (rate_law.get("denominator") or {}).get("terms", [])
@@ -1017,8 +1017,8 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
     flat direction `vanish_direction` names -- so ONE term, the reference,
     loses its constant (the parameter the move removes) and every other scaled
     term keeps its NAME with the value k / k_ref^p. For the vacancy that is the
-    saturated-surface limit (k1 + k2 + k3 on the 186 C CO-oxidation fit,
-    2026-09-29); for an adsorbate it is the quasi-steady state of an
+    saturated-surface limit (every site-consuming constant of a CO-oxidation
+    fit, 2026-09-29); for an adsorbate it is the quasi-steady state of an
     intermediate with any number of producers and consumers, including a
     quadratic one (O* from `O2* + * <=> 2 O*` and `CO* + O* -> CO2 + 2 *`),
     which `merge` and `qss` (one producer, one consumer) cannot write.

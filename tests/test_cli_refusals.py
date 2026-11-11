@@ -86,8 +86,8 @@ def test_a_parent_with_an_inadmissible_certificate_is_refused(store, tmp_path):
 
 
 def test_a_parent_below_the_r2_floor_is_refused_by_name(store, tmp_path):
-    """tcat-campaign-coox#29: B29 run 4 cold-started to R2 = -0.21 and the ladder
-    accepted rungs relative to that non-fit."""
+    """A measured run once cold-started to a negative R2 and the ladder accepted
+    rungs relative to that non-fit."""
     bad = _good_run(label="b29-210") | {"r_squared": -0.208, "optimality": 1e-9}
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
     with pytest.raises(ToolError, match=r"b29-210 is not an optimum to reduce: R2 -0.208 is below 0.8"):
@@ -172,7 +172,7 @@ def test_hashed_parameters_are_present_only_when_given_so_a_dry_run_needs_no_met
 
 def test_every_candidate_row_is_read_from_the_result_objects():
     """No literal move name, verdict or derivation is stamped into a row
-    (CLAUDE.md fragile 48): the writer reads them off the Rewrite and the
+    (a report field is READ, never stamped): the writer reads them off the Rewrite and the
     ScoredCandidate. A source scan holds the writer to that."""
     import ast
     import inspect

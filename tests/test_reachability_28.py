@@ -1,4 +1,4 @@
-"""The reachability fixes of tcat-campaign-coox#28 (PI decisions, 2026-10-12).
+"""The reachability fixes of 2026-10-12 (PI decisions).
 
 The guarded refit is one descent from the warm start, never a restart from the
 scoring fit's end point; a reachable child that beats the parent beyond the

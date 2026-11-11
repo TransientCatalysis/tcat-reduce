@@ -1,4 +1,4 @@
-"""A fit's anchor is a seed: the evidence rebuilds without its bytes (tcat-store-dataerai#16).
+"""A fit's anchor is a seed: the evidence rebuilds without its bytes.
 
 A campaign pull used to arrive without a cross-study seed, and `rebuild_runs` fetched
 the anchor only to discard it, so the reduction died on a KeyError for a file it never

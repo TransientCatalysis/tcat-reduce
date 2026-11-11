@@ -1,6 +1,6 @@
 """`parent-seed.json`: a non-optimal parent's refit starts where the ladder found it out.
 
-Contract 0.8.0 (tcat-campaign-coox#28; PI, 2026-10-12). The document has the shape
+Contract 0.8.0 (PI, 2026-10-12). The document has the shape
 tcat-fit reads as an anchor, so the refit's provenance cites this rung.
 """
 
