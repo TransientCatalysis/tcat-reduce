@@ -29,7 +29,7 @@ SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
 THERMO = SPECS / "model-spec-co-ox-thermo.json"
 pytestmark = pytest.mark.skipif(not THERMO.exists(), reason="spec examples not generated")
 
-#: A CO-saturated surface with CO2* weakly held: the regime of the B29 joint fit.
+#: A CO-saturated surface with CO2* weakly held.
 VALUES = {"log10A_k1": 7.0, "Ea_k1": 5.0, "log10A_k2": 6.0, "Ea_k2": 10.0,
           "log10A_k3": 9.0, "Ea_k3": 60.0, "log10A_k4": 9.0, "Ea_k4": 70.0,
           "log10A_k5": 11.0, "Ea_k5": 60.0, "dH_CO*": -130.0, "dS_CO*": -150.0,
