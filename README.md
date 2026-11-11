@@ -56,10 +56,16 @@ from the parent's ratio at the run temperatures).
 Each candidate is refitted **warm from the parent's optimum** (the embedding point) through
 `tcat_fit.fit.fit_campaign`, and accepted when the F-form likelihood-ratio gate at the
 effective sample size allows the residual rise (`tcat_fit.threshold`) and the child is
-reachable. When no candidate is accepted the best-ratio one is minted with its verdict -- the
-declaration asks for that -- with every candidate's cost, sensitivity, reachability and the
-closed-form rate laws in `reduce-report.json`. The child re-enters `tcat-fit` as the parent did (`--in <child> --in
-<data…> --in <parent fit>` seeds its `K` from the parent's ratio).
+reachable. The emitted `model-spec.json` is the **last child the gate accepted**: a ladder
+(`--target-parameters`) walks on only from an accepted rung, and the candidate of the rung it
+stops on, if that one was not accepted, stays in its rung of `reduce-report.json` and is not
+what the artifact carries. When the first rung's best candidate is not accepted there is no
+accepted child, and that candidate is minted with its verdict -- the declaration asks for
+that. The report's top level says which case it is (`child_spec_id`,
+`child_n_free_constants`, `child_verdict`, `child_rung`, `accepted_rungs`), and every rung
+carries every candidate's cost, sensitivity, reachability and closed-form rate laws. The
+child re-enters `tcat-fit` as the parent did (`--in <child> --in <data…> --in <parent fit>`
+seeds its `K` from the parent's ratio).
 
 Not here: `mbam` (declared; needs a geodesic on second derivatives this tree cannot certify)
 and the axial bed -- each refused by name with its follow-up.
