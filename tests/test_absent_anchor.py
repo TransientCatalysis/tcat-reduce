@@ -15,10 +15,11 @@ from tcat_tool.sdk.store.local import LocalStore
 
 from tcat_reduce import score
 
-SPEC = "spec-co-ox-5step-tst-consistent-2026-10-04-71b5ab"
-CONC = "conc-coox-pd025-2026-09-20-200c-2026-10-04-aaaaaa"
-ANCHOR = "fit-campaign-2026-09-28-d7761b"
-FIT = "fit-campaign-2026-10-04-c28ceb"
+#: Clearly synthetic ids, of the shapes the store mints.
+SPEC = "spec-example-mechanism-2026-01-01-aaaaaa"
+CONC = "conc-example-run-2026-01-01-bbbbbb"
+ANCHOR = "fit-example-2026-01-01-cccccc"
+FIT = "fit-example-2026-01-02-dddddd"
 
 
 def _plant(store: LocalStore, artifact_id: str, name: str) -> None:

@@ -36,11 +36,11 @@ def _plant(store: LocalStore, artifact_id: str, files: dict) -> None:
         store.put(workdir, artifact_id, durability="ephemeral")
 
 
-def _good_run(label="b29-186"):
+def _good_run(label="run-186c"):
     return {"label": label, "temperature_K": 459.15, "constants": ["k1"], "log10_k": [1.0],
-            "log10_scale": -3.8, "residual_sum_of_squares": 1.0, "newton_residual_max": 1e-15,
+            "log10_scale": -4.0, "residual_sum_of_squares": 1.0, "newton_residual_max": 1e-15,
             "jacobian_source": "ad-verified", "geometry": {"flat_directions": [{"k1": 1.0}]},
-            "r_squared": 0.9405, "optimality": 7e-9, "converged": True}
+            "r_squared": 0.94, "optimality": 1e-8, "converged": True}
 
 
 @pytest.fixture
@@ -79,7 +79,7 @@ def test_an_ensemble_whose_provenance_does_not_name_the_spec_at_input_0_is_refus
 
 
 def test_a_parent_with_an_inadmissible_certificate_is_refused(store, tmp_path):
-    bad = _good_run() | {"newton_residual_max": 9.06}
+    bad = _good_run() | {"newton_residual_max": 9.0}
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
     with pytest.raises(ToolError, match="not a solution of the equations"):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
@@ -88,9 +88,9 @@ def test_a_parent_with_an_inadmissible_certificate_is_refused(store, tmp_path):
 def test_a_parent_below_the_r2_floor_is_refused_by_name(store, tmp_path):
     """A measured run once cold-started to a negative R2 and the ladder accepted
     rungs relative to that non-fit."""
-    bad = _good_run(label="b29-210") | {"r_squared": -0.208, "optimality": 1e-9}
+    bad = _good_run(label="run-210c") | {"r_squared": -0.2, "optimality": 1e-9}
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
-    with pytest.raises(ToolError, match=r"b29-210 is not an optimum to reduce: R2 -0.208 is below 0.8"):
+    with pytest.raises(ToolError, match=r"run-210c is not an optimum to reduce: R2 -0.2 is below 0.8"):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
 
 
@@ -154,7 +154,7 @@ def test_the_recomputed_parent_rss_must_agree_with_the_reported_one():
     from tcat_reduce import score
 
     class Run:
-        label = "b29-186"
+        label = "run-186c"
 
     with pytest.raises(score.EvidenceMismatch, match="does not match rebuilt run"):
         score.parent_evidence(None, [Run()], {"runs": [_good_run(label="other")]}, {})

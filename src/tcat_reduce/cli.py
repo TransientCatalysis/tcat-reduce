@@ -133,7 +133,7 @@ def _require_method(ctx: RunContext) -> str:
     if "step_tolerance" in ctx.parameters:
         raise ToolError(
             "step_tolerance is a geodesic tolerance read by `mbam` alone; under "
-            f"{METHOD!r} it would enter the id and change nothing (fragile 47). Drop it.")
+            f"{METHOD!r} it would enter the id and change nothing: a hashed parameter must be read. Drop it.")
     return method
 
 
@@ -362,7 +362,7 @@ def _reduce(ctx: RunContext) -> None:
                 else min(scorable, key=lambda sc: sc.ratio))
         if joint:
             # Same rule as below, on the joint path: the scoring fits are
-            # residual-only since 2026-09-29 (handoff section 3), so the
+            # residual-only, so the
             # winner's geometry and intervals come from its guarded refit.
             try:
                 winner = candidate_of[id(best)]
@@ -571,7 +571,7 @@ REDUCE = Tool(
             "intermediate quasi-steady (merged, lumped, or Briggs-Haldane) -- chosen\n"
             "from the fit's flat directions, refitted warm, and gated by the F-form\n"
             "likelihood ratio at the effective sample size. Nothing is made\n"
-            "irreversible: that limit breaks the cycle constraint (fragile 51)."),
+            "irreversible: that limit breaks the cycle constraint."),
     run=_reduce,
     min_inputs=2,
     max_inputs=2,
