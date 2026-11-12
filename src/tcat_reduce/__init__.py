@@ -16,4 +16,4 @@ Three modules carry the science and know nothing about artifacts or the SDK:
 `cli.py` is the conforming shell.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

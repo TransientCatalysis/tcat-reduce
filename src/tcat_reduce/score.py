@@ -124,33 +124,26 @@ class ParentEvidence:
 def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") -> tuple[list, dict]:
     """The fit's runs, from the artifacts and settings its provenance names.
 
-    Inputs after the specification are data; an input carrying `report.json`
-    and no `dataset.json` was the fit's warm-start anchor and is skipped, as
-    the fitter skips it.
-
-    The anchor is a SEED: recorded, but not needed (PI, 2026-10-01). So it is
-    recognised without its bytes when the store lacks it: an absent input minted
-    by the same tool as the evidence fit is that fit's anchor, because a fit takes
-    fits only as anchors, never as data. Any other absent input still fails, since
-    the residual cannot be rebuilt without it.
+    Inputs are sorted by the one classifier every tool shares
+    (`tcat_kinetics.data.classify_fit_inputs`): after the specification, a fit
+    anchor, a reduction rung's parent seed, or a seed the store lacks (a seed is
+    recorded, not needed) is skipped as the fitter skipped it; everything else is
+    data, and missing data is refused by name.
     """
     from pathlib import Path
 
     settings = dict(record.get("parameters", {}))
     dt = float(settings.get("dt", 0.05))
-    own_tool = str(record.get("artifact_id", "")).split("-", 1)[0]
+    try:
+        sorted_inputs = _data.classify_fit_inputs(store, record)
+    except _data.FitInputsError as exc:
+        raise EvidenceMismatch(str(exc)) from None
     runs = []
-    for artifact_id in record["inputs"][1:]:
-        if own_tool and artifact_id.split("-", 1)[0] == own_tool and not store.exists(artifact_id):
-            continue
+    for artifact_id in sorted_inputs.data:
         directory = Path(store.get(artifact_id))
-        if not (directory / "dataset.json").exists() and (directory / "report.json").exists():
-            continue
         document = _data.read_dataset_document(directory)
         table = _data.read_table(directory)
         runs.append(_data.run_from(mech, document, table, dt, observed_species))
-    if not runs:
-        raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
     if settings.get("start_time") is not None or settings.get("end_time") is not None:
         # the same window the fitter applied, or the parent's residual is recomputed on
         # different data and the evidence check fails for a reason that is not the fit
@@ -398,7 +391,8 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
         result = _joint.fit_joint(child_model, x0, n_multistart=multistart,
                                   max_nfev=min(int(evidence.settings.get("max_nfev", 600)),
                                                SCORE_MAX_NFEV_JOINT),
-                                  seed_label=f"{child.spec_id}:reduce", guards=False)
+                                  seed_label=f"{child.spec_id}:reduce", guards=False,
+                                  pins=joint_scale_pins(evidence.settings, evidence.runs))
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         # the joint fitter refuses non-solutions by raising, which is a
         # verdict on the candidate, not a failure of the machinery
@@ -447,7 +441,8 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
     result = _joint.fit_joint(child_model, x0,
                               n_multistart=multistart,
                               max_nfev=int(evidence.settings.get("max_nfev", 600)),
-                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
+                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True,
+                              pins=joint_scale_pins(evidence.settings, evidence.runs))
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])
     scored.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
@@ -569,6 +564,35 @@ def per_temperature_verdict(results, ratio: float, threshold: float) -> tuple[st
     return "rejected", ""
 
 
+def parent_scale(settings: dict) -> str:
+    """The parent fit's `scale` policy, as its provenance recorded it (absent = the
+    fitter's default, `fitted`). A child refit under another policy would be scored
+    against a parent it does not nest in: a held scale fitted free (or a free one
+    held) moves the residual for a reason that is not the limit being tested."""
+    scale = settings.get("scale", "fitted")
+    try:
+        _fit.resolve_scale(scale)
+    except ValueError as exc:
+        raise EvidenceMismatch(f"the parent fit's recorded scale: {exc}") from None
+    return scale
+
+
+def joint_scale_pins(settings: dict, runs) -> dict | None:
+    """The joint fitter's pins for the parent's `scale` policy, exactly as tcat-fit
+    builds them: `physical` holds the campaign's physical scale, a number holds that
+    value, `fitted` holds nothing."""
+    policy, value = _fit.resolve_scale(parent_scale(settings))
+    if policy == "fitted":
+        return None
+    if policy == "value":
+        return {"log10_scale": value}
+    physical = _data.campaign_physical_scale(runs)
+    if physical is None:
+        raise EvidenceMismatch("the parent fit held scale=physical, and the rebuilt runs' "
+                               "records do not all state the physical site-count scale")
+    return {"log10_scale": physical}
+
+
 def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
                     multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
     """Refit the child warm from the parent and apply the gate."""
@@ -595,7 +619,8 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
             child, evidence.runs, n_multistart=multistart,
             max_nfev=min(int(settings.get("max_nfev", 400)), SCORE_MAX_NFEV),
             censoring=settings.get("censoring", "ignore"),
-            seeds=seeds, solver=settings.get("solver"), guards=False)
+            seeds=seeds, solver=settings.get("solver"), guards=False,
+            scale=parent_scale(settings))
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         scored.verdict = "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -637,7 +662,8 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
         child, evidence.runs, n_multistart=multistart,
         max_nfev=int(evidence.settings.get("max_nfev", 400)),
         censoring=evidence.settings.get("censoring", "ignore"),
-        seeds=seeds, solver=evidence.settings.get("solver"), guards=True)
+        seeds=seeds, solver=evidence.settings.get("solver"), guards=True,
+        scale=parent_scale(evidence.settings))
     scored.results = list(results)
     scored.log10_scale = float(log10_scale)
     scored.rss_child = [float(r.residual_sum_of_squares) for r in results]

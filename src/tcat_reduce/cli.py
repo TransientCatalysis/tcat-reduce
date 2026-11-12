@@ -46,7 +46,7 @@ from tcat_tool.sdk.provenance import read_record
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
 from tcat_kinetics.thermo_model import spec_thermodynamics
-from tcat_kinetics._cli import _short_name
+from tcat_tool.sdk import short_name
 
 from . import network, propose, score
 
@@ -104,7 +104,7 @@ def _reduce_hashed(args, params: dict) -> dict:
 def _reduce_name(_args, inputs) -> str:
     stem = inputs[0].split("-20")[0] if inputs else "reduce"
     parts = [p for p in stem.split("-") if p not in ("spec",)]
-    return _short_name("-".join(parts)) if parts else "reduce"
+    return short_name("-".join(parts)) if parts else "reduce"
 
 
 def _read_spec(directory) -> dict:
@@ -246,7 +246,10 @@ def _reduce(ctx: RunContext) -> None:
             f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
             f"evidence is a {'per-temperature' if joint else 'joint'} fit; a reduction is a "
             "statement about one parameterisation. Reduce against a fit of this specification.")
-    runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    try:
+        runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    except score.EvidenceMismatch as exc:
+        raise ToolError(str(exc)) from exc
     ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, "
             + (f"{len(parent_document.get('free_parameters', []))} physical parameters, joint"
                if joint else f"{parent.n_constants} free constants")
@@ -622,6 +625,8 @@ REDUCE = Tool(
     max_inputs=2,
     add_arguments=_reduce_arguments,
     hashed_parameters=_reduce_hashed,
+    # The declaration's three parameters; any other --param key is refused by name.
+    known_parameters="declaration",
     artifact_name=_reduce_name,
     default_durability="durable",
     notes="tcat-reduce. Prototype of the limit-ladder method on the gradientless path.",

@@ -1,21 +1,38 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-reduce"
-version = "0.1.0"
-description = "tcat-reduce: reduce a mechanism to the parameters its data can support -- quasi-equilibration, irreversibility and step-merge limits proposed from a fit's flat directions, scored by warm refit, gated by the F-form likelihood ratio; emits the reduced mechanism as a model-spec."
+dynamic = ["version"]
+description = "tcat-reduce: reduce a mechanism to the parameters its data can support -- quasi-equilibrium, quasi-steady (merge, lump, Briggs-Haldane) and vanishing-species limits of a reversible parent, each proposed from the sensitivity along its own limit direction, scored by warm refit, gated by the F-form likelihood ratio; emits the reduced mechanism as a model-spec."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
 dependencies = [
-    "tcat-tool-standard>=0.5",
-    "tcat-kinetics>=0.1",
-    "tcat-fit>=0.1",
+    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...), sdk.short_name
+    "tcat-data-standard>=0.12",     # validate_model_spec (schema 0.6.0 children)
+    "tcat-kinetics>=0.2",           # classify_fit_inputs, equilibrated/quasi-steady integration
+    "tcat-fit>=0.2",                # fit_campaign(scale=...), fit_joint(pins=...)
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.30",
+    "sympy>=1.12",                  # imported at module level by the rewrites
 ]
 
 [project.optional-dependencies]
@@ -35,10 +52,17 @@ tcat-reduce = "tcat_reduce.cli:reduce_main"
 Homepage = "https://github.com/TransientCatalysis/tcat-reduce"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
 
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_reduce.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
 [tool.setuptools.package-data]
+tcat_reduce = ["_tcat_build.json"]
 "*" = ["*.json"]
 
 [tool.pytest.ini_options]
