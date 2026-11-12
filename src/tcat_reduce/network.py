@@ -365,11 +365,40 @@ def _render_equation(gas_left, counts_left, sites_left, gas_right, counts_right,
 
 # ---------------------------------------------------------------- the moves
 
+def require_independent_equilibria(mech, positions) -> None:
+    """Refuse a set of equilibrated steps whose surface stoichiometry is dependent.
+
+    Equilibrating every step of a closed cycle (CO adsorption, O2 adsorption and the
+    surface reaction of an oxidation, all three) leaves one equilibrium relation the
+    product of the others: one multiplier is undetermined and the DAE's Jacobian is
+    singular, so the child cannot be integrated. The integrator refuses such a
+    mechanism; refusing the REWRITE here makes it a recorded `rewrite-refused` with
+    this reason, at proposal, instead of a refit failure found after a scoring pass.
+    The test is the integrator's own: the adsorbate stoichiometry of the equilibrated
+    steps must have full column rank."""
+    positions = sorted(set(positions))
+    S = np.zeros((len(mech.adsorbates), len(positions)))
+    for col, position in enumerate(positions):
+        step = mech.steps[position]
+        for idx, stoich in step["reactants"].items():
+            S[idx, col] -= stoich
+        for idx, stoich in step["products"].items():
+            S[idx, col] += stoich
+    rank = int(np.linalg.matrix_rank(S)) if S.size else 0
+    if rank < len(positions):
+        raise ValueError(
+            f"equilibrate: steps {[p + 1 for p in positions]} would all be quasi-equilibrated, "
+            f"and their surface stoichiometry is dependent (rank {rank} of {len(positions)}): "
+            "one equilibrium relation is the product of the others (a closed cycle at "
+            "equilibrium carries no net rate), so the child is not integrable")
+
+
 def equilibrate(document: dict, step_number: int) -> Rewrite:
     """k_i, k_-i -> inf at fixed K_i = k_i / k_-i: the step becomes a constraint."""
     parent = mech_mod.from_document(document)
     step = _step(document, step_number)
     i = step_number
+    require_independent_equilibria(parent, list(parent.equilibrated_steps) + [i - 1])
     constraint = step.get("constraint") or {}
     closure = constraint.get("kind") == "thermodynamic_closure" and not constraint.get("equilibrated")
     if not closure:

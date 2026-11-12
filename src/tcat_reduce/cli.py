@@ -349,9 +349,23 @@ def _reduce(ctx: RunContext) -> None:
                 check_reachable(candidate, sc)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
+            # Every candidate was refused as a rewrite or failed its refit. The rung is
+            # RECORDED -- each move with its verdict and the reason -- rather than left
+            # on stderr: a ladder that stopped here must say what it tried and why
+            # nothing could be scored.
+            for candidate, scored in zip(kept, scored_all):
+                rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
+                                         direction_scan_result=None))
+            reasons = "; ".join(f"{r['move']}{tuple(r['steps'])}: {r['verdict']}: "
+                                f"{r.get('message') or 'no message'}" for r in rows)
             if not rungs:
-                raise ToolError("no candidate could be refitted; see the log for each failure")
-            stop_reason = "no candidate of the last accepted rung could be refitted"
+                raise ToolError(f"no candidate could be refitted or written: {reasons}")
+            rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
+                          "ranked_moves": ranking, "unsupported_limits": unsupported,
+                          "chosen": {"move": None, "steps": [], "verdict": NO_SCORABLE_CANDIDATE,
+                                     "ratio": None, "threshold": None, "reachability": None}})
+            stop_reason = (f"no candidate of rung {len(rungs)} could be refitted or written "
+                           f"({reasons})")
             break
         # Among candidates the GATE accepted, the one the data is most blind to
         # (the proposer's sensitivity), not the smallest ratio: between free
@@ -474,8 +488,11 @@ def _reduce(ctx: RunContext) -> None:
             f"vs {final['chosen']['threshold']:.4f}); rung {emitted + 1} of {len(rungs)}")
     if emitted < len(rungs) - 1:
         last = rungs[-1]["chosen"]
-        ctx.log(f"rung {len(rungs)}'s best candidate, {last['move']}{tuple(last['steps'])}, was "
-                f"{last['verdict']}: recorded in its rung, not emitted")
+        if last["move"] is None:
+            ctx.log(f"rung {len(rungs)}: {stop_reason}; recorded in its rung, nothing emitted")
+        else:
+            ctx.log(f"rung {len(rungs)}'s best candidate, {last['move']}{tuple(last['steps'])}, "
+                    f"was {last['verdict']}: recorded in its rung, not emitted")
 
     (ctx.workdir / "model-spec.json").write_text(
         json.dumps(child_document, indent=2) + "\n", encoding="utf-8")
@@ -509,6 +526,11 @@ def _reduce(ctx: RunContext) -> None:
             json.dumps(seed, indent=2) + "\n", encoding="utf-8")
         ctx.log(f"the parent is not an optimum: {PARENT_SEED_FILE} carries the point to refit "
                 f"{seed['seed_of']} from (pass this artifact to tcat-fit as its parent seed)")
+
+
+#: The verdict of a rung on which every candidate was refused as a rewrite or failed
+#: its refit: recorded with each candidate's own verdict and reason, never emitted.
+NO_SCORABLE_CANDIDATE = "no-scorable-candidate"
 
 
 def emitted_rung(rungs: list) -> int:

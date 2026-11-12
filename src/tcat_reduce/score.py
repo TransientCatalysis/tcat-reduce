@@ -786,6 +786,10 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
                                         if r.newton_residual_max is not None else None),
                 "jacobian_source": r.jacobian_source,
                 "identifiable": [bool(b) for b in r.identifiable],
+                # constants determined only through the anchor's held scale, which
+                # the anchor did not identify: not counted identifiable above
+                "conditional_on": {str(k): list(v)
+                                   for k, v in (getattr(r, "conditional_on", None) or {}).items()},
                 "multistart_total": int(r.multistart_total),
                 "multistart_refused": int(r.multistart_refused),
                 "geometry": r.geometry,

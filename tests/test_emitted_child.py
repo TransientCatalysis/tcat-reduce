@@ -159,8 +159,10 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=No
         calls["rung"] += 1
         out = []
         for rw in rewrites:
-            sc = score.ScoredCandidate(rewrite=rw, ratio=1.0 if verdict == "accepted" else 1.2,
-                                       threshold=1.01, verdict=verdict)
+            ratio = {"accepted": 1.0, "refit-failed": float("nan")}.get(verdict, 1.2)
+            sc = score.ScoredCandidate(rewrite=rw, ratio=ratio, threshold=1.01, verdict=verdict,
+                                       message="RuntimeError: scripted" if verdict == "refit-failed"
+                                       else "")
             sc.warm_start = [{n: 0.0 for n in sc.child.constant_names}]
             out.append(sc)
         return out
@@ -172,7 +174,7 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=No
     def row(sc, _evidence, *, proposed_from, direction_scan_result):
         return {"move": sc.rewrite.move, "steps": list(sc.rewrite.steps),
                 "derivation": sc.rewrite.derivation, "verdict": sc.verdict, "ratio": sc.ratio,
-                "child_spec_id": sc.rewrite.document["spec_id"]}
+                "message": sc.message, "child_spec_id": sc.rewrite.document["spec_id"]}
 
     monkeypatch.setattr(score, "rebuild_runs", lambda *a, **k: (
         [SimpleNamespace(label="run-a", temperature_K=450.0)], {}))
@@ -223,6 +225,25 @@ def test_the_tool_emits_the_accepted_child_when_the_next_rung_is_rejected(tmp_pa
     assert _equilibrated_steps(rejected["child_document"]) == [1, 5]
     assert rejected["candidates"][0]["child_spec_id"] == rejected["child_document"]["spec_id"]
     assert rejected["child_document"]["spec_id"] != report["child_spec_id"]
+
+
+def test_a_rung_whose_every_candidate_failed_is_recorded_with_the_move_and_the_reason(
+        tmp_path, monkeypatch):
+    """Rung 2's only candidate fails its refit. Until 2026-11-12 the ladder stopped
+    without recording the rung, so the move and the reason were on stderr only."""
+    spec, report = _run_scripted_ladder(tmp_path, monkeypatch, ["accepted", "refit-failed"],
+                                        target=3)
+    assert len(report["rungs"]) == 2
+    failed = report["rungs"][1]
+    assert failed["chosen"]["verdict"] == cli.NO_SCORABLE_CANDIDATE
+    assert "child_document" not in failed
+    assert [(c["move"], c["steps"], c["verdict"]) for c in failed["candidates"]] == \
+        [("equilibrate", [5], "refit-failed")]
+    assert "scripted" in failed["candidates"][0]["message"]
+    assert "equilibrate(5,): refit-failed: RuntimeError: scripted" in report["stop_reason"]
+    # the emitted child is still rung 1's, the last accepted one
+    assert report["child_rung"] == 1 and report["accepted_rungs"] == 1
+    assert spec["spec_id"] == report["rungs"][0]["child_document"]["spec_id"]
 
 
 def test_the_tool_emits_the_last_child_when_every_rung_is_accepted(tmp_path, monkeypatch):

@@ -185,3 +185,26 @@ def test_every_candidate_row_is_read_from_the_result_objects():
     for forbidden in ("accepted", "rejected", "equilibrate", "irreversible", "merge",
                       "limit-ladder"):
         assert forbidden not in literals, f"as_row stamps {forbidden!r} as a literal"
+
+
+def test_a_child_fits_row_carries_which_constants_rest_on_the_held_scale():
+    """A child refitted per temperature holds the anchor's scale on every other run;
+    a constant determined only through it is not identifiable there, and the row
+    says which and why rather than leaving a bare False."""
+    from types import SimpleNamespace
+
+    from tcat_reduce import network, score
+
+    rewrite = network.apply(json.loads(PARENT.read_text("utf-8")), "equilibrate", (1,))
+    result = SimpleNamespace(label="run-a", constant_names=("K1", "k2"), log10_k=[1.0, 2.0],
+                             r_squared=0.99, newton_residual_max=1e-12,
+                             jacobian_source="ad-verified", identifiable=[True, False],
+                             conditional_on={"k2": ["log10_scale"]}, multistart_total=2,
+                             multistart_refused=0, geometry={})
+    scored = score.ScoredCandidate(rewrite=rewrite, results=[result], log10_scale=-3.0,
+                                   rss_child=[1.0], ratio=1.0, threshold=1.01,
+                                   verdict="accepted")
+    evidence = SimpleNamespace(rss_reported=[1.0], rss_recomputed=[1.0], rss_total=1.0,
+                               n_eff=[100.0], n_parameters=10)
+    row = score.as_row(scored, evidence, proposed_from={}, direction_scan_result=None)
+    assert row["child_fit"]["runs"][0]["conditional_on"] == {"k2": ["log10_scale"]}

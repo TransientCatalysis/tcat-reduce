@@ -5,7 +5,7 @@ abstract: >-
   Implements the declared tool `tcat-reduce` under the `limit-ladder` method. Emits the reduced mechanism as a model-spec carrying derived_from and its one-line derivation; quasi-equilibrated steps are integrated by tcat-kinetics as an index-1 DAE.
 type: software
 version: 0.2.0
-date-released: "2026-09-28"
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-reduce"
 keywords:
