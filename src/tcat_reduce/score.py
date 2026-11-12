@@ -29,6 +29,7 @@ registry name.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -37,6 +38,7 @@ from tcat_kinetics import data as _data
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
 from tcat_fit import fit as _fit
+from tcat_fit.parallel import sum_of_squares
 from tcat_fit import threshold as _threshold
 
 from .network import Rewrite
@@ -86,7 +88,7 @@ class ParentEvidence:
 
     @property
     def rss_total(self) -> float:
-        return float(sum(self.rss_recomputed))
+        return math.fsum(self.rss_recomputed)
 
     @property
     def n_parameters(self) -> int:
@@ -184,7 +186,7 @@ def parent_evidence(mech, runs: list, report: dict, settings: dict) -> ParentEvi
         plain = _plain_residual(mech, run, settings)
         vector = [by_name[n] for n in mech.constant_names] + [float(entry["log10_scale"])]
         residual = plain(vector)
-        rss = float(residual @ residual)
+        rss = sum_of_squares(residual)
         want = float(entry["residual_sum_of_squares"])
         if not np.isclose(rss, want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
             raise EvidenceMismatch(
@@ -212,7 +214,7 @@ def evidence_from_results(mech, runs: list, results: list, settings: dict) -> Pa
         residual = plain(vector)
         log10.append(dict(zip(mech.constant_names, map(float, result.log10_k))))
         scales.append(float(result.log10_scale))
-        rss.append(float(residual @ residual))
+        rss.append(sum_of_squares(residual))
         n_eff.append(_threshold.effective_n([residual]))
         fns.append(plain)
     return ParentEvidence(mech=mech, runs=runs, settings=settings, log10=log10,
@@ -241,7 +243,7 @@ class JointEvidence:
 
     @property
     def rss_total(self) -> float:
-        return float(sum(self.rss_recomputed))
+        return math.fsum(self.rss_recomputed)
 
     @property
     def n_parameters(self) -> int:
@@ -326,11 +328,11 @@ def joint_evidence(mech, runs: list, report: dict, settings: dict) -> JointEvide
             f"toolchain builds for {mech.spec_id}: {list(model.names)}")
     theta = np.asarray(report["theta"], dtype=float)
     residuals = joint_residuals(model, theta)
-    recomputed = [float(r @ r) for r in residuals]
+    recomputed = [sum_of_squares(r) for r in residuals]
     want = float(report["rss"])
-    if not np.isclose(sum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
+    if not np.isclose(math.fsum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
         raise EvidenceMismatch(
-            f"the joint parent's residual at its recorded optimum recomputes to {sum(recomputed):.10g} "
+            f"the joint parent's residual at its recorded optimum recomputes to {math.fsum(recomputed):.10g} "
             f"against the reported {want:.10g}; this toolchain does not reproduce the fit it is "
             "asked to reduce against. Refit the parent under the installed tools and reduce against that.")
     n_eff = [_threshold.effective_n([r]) for r in residuals]
@@ -407,8 +409,8 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
         return scored
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])
-    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
     scored.verdict, scored.message = joint_verdict(
         result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
     if scored.message:
@@ -448,8 +450,8 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
                               seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])
-    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
     scored.verdict, scored.message = joint_verdict(
         result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
     return scored
@@ -461,7 +463,7 @@ def evidence_from_joint_result(child, runs: list, result, settings: dict) -> Joi
 
     model = build_from_spec(child, runs, solver=settings.get("solver"))
     residuals = joint_residuals(model, result.theta)
-    rss = [float(r @ r) for r in residuals]
+    rss = [sum_of_squares(r) for r in residuals]
     return JointEvidence(mech=child, runs=runs, settings=settings, model=model,
                          theta=np.asarray(result.theta, dtype=float), rss_reported=[float(result.rss)],
                          rss_recomputed=rss, n_eff=[_threshold.effective_n([r]) for r in residuals])
@@ -490,7 +492,7 @@ def direction_scan(evidence: ParentEvidence, loadings: dict[str, float]) -> dict
         rows = []
         for step in SCAN_DECADES:
             r = plain(base + step * v)
-            rss = float(r @ r) if np.isfinite(r).all() else float("nan")
+            rss = sum_of_squares(r) if np.isfinite(r).all() else float("nan")
             rows.append(rss / evidence.rss_recomputed[i])
         out["ratio_by_run"][run.label] = rows
     return out
@@ -537,6 +539,36 @@ def _with_derived(mech, run, log10: dict) -> dict:
     return out
 
 
+def per_temperature_verdict(results, ratio: float, threshold: float) -> tuple[str, str]:
+    """The per-temperature gate: one function, read by the scoring fit AND the
+    winner's guarded refit, so the two cannot judge a child by different rules
+    (`joint_verdict` is its joint twin).
+
+    The certificate comes before the ratio: a refit whose trajectory is not a
+    solution of the equations on any run is `refit-inadmissible` whatever its
+    residual says, because an unconverged trajectory can fit better than any
+    solution. Otherwise the F-form threshold decides; a ratio that is not a
+    number fails it.
+
+    Until 2026-11-12 only the scoring fit was judged. The guarded refit -- the
+    fit whose constants and intervals the report carries and the next rung
+    reads -- updated the ratio and kept the scoring verdict, and the tool then
+    stamped it `accepted`: a winner whose guarded refit missed the threshold or
+    the certificate was reported accepted on the strength of a different fit.
+    """
+    inadmissible = [r.label for r in results
+                    if r.newton_residual_max is None or not np.isfinite(r.newton_residual_max)
+                    or r.newton_residual_max > NEWTON_ADMISSIBLE
+                    or not np.isfinite(r.residual_sum_of_squares)]
+    if inadmissible:
+        return ("refit-inadmissible",
+                f"the refit's trajectory is not a solution of the equations on "
+                f"{inadmissible} (certificate above {NEWTON_ADMISSIBLE:g})")
+    if np.isfinite(ratio) and ratio <= threshold:
+        return "accepted", ""
+    return "rejected", ""
+
+
 def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
                     multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
     """Refit the child warm from the parent and apply the gate."""
@@ -573,19 +605,8 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored.results = list(results)
     scored.log10_scale = float(log10_scale)
     scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
-    inadmissible = [r.label for r in results
-                    if r.newton_residual_max is None or not np.isfinite(r.newton_residual_max)
-                    or r.newton_residual_max > NEWTON_ADMISSIBLE
-                    or not np.isfinite(r.residual_sum_of_squares)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
-    if inadmissible:
-        scored.verdict = "refit-inadmissible"
-        scored.message = (f"the refit's trajectory is not a solution of the equations on "
-                          f"{inadmissible} (certificate above {NEWTON_ADMISSIBLE:g})")
-    elif scored.ratio <= scored.threshold:
-        scored.verdict = "accepted"
-    else:
-        scored.verdict = "rejected"
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
+    scored.verdict, scored.message = per_temperature_verdict(results, scored.ratio, scored.threshold)
     if log:
         log(f"  {rewrite.move}{rewrite.steps}: ratio {scored.ratio:.4f} vs threshold "
             f"{scored.threshold:.4f} -> {scored.verdict}")
@@ -603,7 +624,11 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
     descent stopped at on `ftol`, and on a ridge spanning >20 decades its first
     steps depend on the last bits of that point: measured 2026-10-12 on the joint
     path, the restart stayed in the box on arm64 and walked far into another
-    basin on x86, while a single descent from the warm start agreed on both."""
+    basin on x86, while a single descent from the warm start agreed on both.
+
+    The verdict is re-judged here by `per_temperature_verdict`, the scoring
+    path's own gate: the report quotes this fit, so this fit is what passes or
+    fails."""
     child = scored.child
     seeds = [np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]],
                         dtype=float)
@@ -616,7 +641,9 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
     scored.results = list(results)
     scored.log10_scale = float(log10_scale)
     scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
+    # re-judged on THIS fit, by the same gate as the scoring fit
+    scored.verdict, scored.message = per_temperature_verdict(results, scored.ratio, scored.threshold)
     return scored
 
 
@@ -688,7 +715,7 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "rss_parent": {"reported": evidence.rss_reported, "recomputed": evidence.rss_recomputed,
                        "total": evidence.rss_total},
         "rss_child": {"per_run": scored.rss_child,
-                      "total": float(sum(scored.rss_child)) if scored.rss_child else None},
+                      "total": math.fsum(scored.rss_child) if scored.rss_child else None},
         "ratio": scored.ratio if np.isfinite(scored.ratio) else None,
         "ratio_by_run": [c / p for c, p in zip(scored.rss_child, evidence.rss_recomputed)],
         "n_eff": evidence.n_eff,
@@ -859,7 +886,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                 "message": "no limit direction to test"}
     joint = getattr(evidence, "kind", None) == "joint"
     child_mech = mech_mod.from_document(scored.rewrite.document)
-    rss_child = float(sum(scored.rss_child))
+    rss_child = math.fsum(scored.rss_child)
     rss_edge, ts = 0.0, []
     if joint:
         from tcat_kinetics.thermo_model import build_from_spec
@@ -896,7 +923,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                                "parent's box" + (f" (off by up to {dist['max_fraction_of_box']:.3g} of "
                                f"a box width: {', '.join(list(dist['violated'])[:4])})"
                                if dist.get("computed") else "")}
-        rss_edge = float(sum(float(r @ r) for r in joint_residuals(parent, point)))
+        rss_edge = math.fsum(sum_of_squares(r) for r in joint_residuals(parent, point))
         ts.append(t)
         parent_point = {"parameters": list(parent.names), "values": [float(v) for v in point]}
     else:
@@ -925,7 +952,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                                   + [float(scored.results[i].log10_scale)]})
             plain = _plain_residual(evidence.mech, run, evidence.settings)
             r = plain(np.concatenate([point, [scored.results[i].log10_scale]]))
-            rss_edge += float(r @ r)
+            rss_edge += sum_of_squares(r)
             ts.append(t)
     ratio = rss_edge / rss_child if rss_child > 0 else float("inf")
     ok = bool(np.isfinite(ratio) and ratio <= scored.threshold)
@@ -980,8 +1007,8 @@ def in_box_probe(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
     probe = ScoredCandidate(rewrite=scored.rewrite, level=scored.level, multistart=1)
     probe.threshold, probe.n_removed = scored.threshold, scored.n_removed
     probe.results = [result]
-    probe.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    probe.ratio = float(sum(probe.rss_child)) / evidence.rss_total
+    probe.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    probe.ratio = math.fsum(probe.rss_child) / evidence.rss_total
     probe.verdict, probe.message = joint_verdict(
         result.rss, result.newton_residual_max, probe.ratio, probe.threshold)
     reach = reachability(probe, evidence, direction, free, gain) if probe.verdict == "accepted" else None

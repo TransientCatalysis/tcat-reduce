@@ -100,7 +100,9 @@ def test_the_per_temperature_guarded_refit_seeds_from_the_warm_start(monkeypatch
 
     def fake_campaign(ch, runs, **kw):
         seen["seeds"] = [s.tolist() for s in kw["seeds"]]
-        return [types.SimpleNamespace(residual_sum_of_squares=1.0)], -2.0
+        # a certified result: the guarded refit now re-judges the verdict, which reads it
+        return [types.SimpleNamespace(residual_sum_of_squares=1.0, newton_residual_max=0.0,
+                                      label="run")], -2.0
 
     monkeypatch.setattr(score._fit, "fit_campaign", fake_campaign)
     monkeypatch.setattr(score.ScoredCandidate, "child", property(lambda self: child))

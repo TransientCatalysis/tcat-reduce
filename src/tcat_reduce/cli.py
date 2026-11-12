@@ -397,11 +397,10 @@ def _reduce(ctx: RunContext) -> None:
             # (K Pf - Pr)/(1 + K) goes degenerate.
             try:
                 winner = candidate_of[id(best)]
-                best = score.refit_with_guards(best, evidence)
+                best = score.refit_with_guards(best, evidence)     # re-judges the verdict
                 ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
                         f"ratio {best.ratio:.4f} -> {best.verdict}")
-                if best.verdict in ("accepted", "parent-not-optimal"):
-                    best.verdict = "accepted"          # re-judged on the guarded refit
+                if best.verdict == "accepted":
                     check_reachable(winner, best)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"

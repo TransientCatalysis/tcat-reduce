@@ -129,10 +129,12 @@ def _plant(store: LocalStore, artifact_id: str, files: dict, inputs=()) -> None:
         store.put(workdir, artifact_id, durability="ephemeral")
 
 
-def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target):
+def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=None):
     """`cli._reduce` end to end with the scoring scripted: rung n proposes one
     equilibration and the gate returns `verdicts[n]`. Everything else is the
-    tool's own code: the loop, the rewrites, the emitted files."""
+    tool's own code: the loop, the rewrites, the emitted files. With
+    `guarded_rss` the winner's guarded refit is the tool's own too, over a
+    fitter that returns that residual sum of squares."""
     store = LocalStore(tmp_path / "store")
     _plant(store, SPEC_ID, {"model-spec.json": _parent()})
     run = {"label": "run-a", "temperature_K": 450.0, "constants": ["k1"], "log10_k": [1.0],
@@ -142,7 +144,8 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target):
     _plant(store, FIT_ID, {"report.json": {"runs": [run]}}, inputs=[SPEC_ID])
 
     moves = [("equilibrate", (1,)), ("equilibrate", (5,)), ("equilibrate", (2,))]
-    evidence = SimpleNamespace(n_eff=[100.0], parameter_names=["k1"], settings={})
+    evidence = SimpleNamespace(n_eff=[100.0], parameter_names=["k1"], settings={},
+                               runs=[None], log10_scale=[-4.0], rss_total=1.0)
     calls = {"rung": 0}
 
     def candidates(document, _evidence, _report):
@@ -154,8 +157,13 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target):
     def scored(rewrites, _evidence, log=None):
         verdict = verdicts[calls["rung"]]
         calls["rung"] += 1
-        return [score.ScoredCandidate(rewrite=rw, ratio=1.0 if verdict == "accepted" else 1.2,
-                                      threshold=1.01, verdict=verdict) for rw in rewrites]
+        out = []
+        for rw in rewrites:
+            sc = score.ScoredCandidate(rewrite=rw, ratio=1.0 if verdict == "accepted" else 1.2,
+                                       threshold=1.01, verdict=verdict)
+            sc.warm_start = [{n: 0.0 for n in sc.child.constant_names}]
+            out.append(sc)
+        return out
 
     def guarded(best, _evidence):
         best.results = [SimpleNamespace(as_dict=lambda: {})]
@@ -172,7 +180,12 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target):
     monkeypatch.setattr(propose, "candidates_from_evidence", candidates)
     monkeypatch.setattr(score, "score_candidates_parallel", scored)
     monkeypatch.setattr(score, "reachability", lambda *a, **k: {"reachable": True, "message": "reachable"})
-    monkeypatch.setattr(score, "refit_with_guards", guarded)
+    if guarded_rss is None:
+        monkeypatch.setattr(score, "refit_with_guards", guarded)
+    else:
+        fitted = SimpleNamespace(residual_sum_of_squares=guarded_rss, newton_residual_max=1e-15,
+                                 label="run-a", as_dict=lambda: {})
+        monkeypatch.setattr(score._fit, "fit_campaign", lambda *a, **k: ([fitted], -4.0))
     monkeypatch.setattr(score, "direction_scan", lambda *a, **k: {})
     monkeypatch.setattr(score, "as_row", row)
     monkeypatch.setattr(score, "evidence_from_results", lambda *a, **k: evidence)
@@ -231,3 +244,16 @@ def test_the_tool_mints_a_rejected_first_rung_with_its_verdict_at_the_top_of_the
     assert report["child_spec_id"] == spec["spec_id"]
     assert report["child_verdict"] == "rejected" and report["accepted_rungs"] == 0
     assert report["child_rung"] == 1
+
+
+def test_a_winner_whose_guarded_refit_misses_the_threshold_is_reported_rejected_not_accepted(
+        tmp_path, monkeypatch):
+    """The scoring fit passed the gate; the guarded refit, whose numbers the
+    report quotes, did not. The rung is rejected, and nothing is emitted as
+    accepted."""
+    spec, report = _run_scripted_ladder(tmp_path, monkeypatch, ["accepted"], target=3,
+                                        guarded_rss=1.2)
+    chosen = report["rungs"][0]["chosen"]
+    assert chosen["ratio"] == pytest.approx(1.2) and chosen["verdict"] == "rejected"
+    assert report["child_verdict"] == "rejected" and report["accepted_rungs"] == 0
+    assert report["stop_reason"] == "the best candidate of rung 1 was rejected"
