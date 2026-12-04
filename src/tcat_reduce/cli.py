@@ -7,20 +7,26 @@ Input 0 is the mechanism, input 1 the fit that is the evidence about it --
 REQUIRED to be a fit of that mechanism, checked against the fit's provenance,
 because a reduction against someone else's fit of a different mechanism is not
 a defensible operation and would produce a plausible child with no error
-anywhere (the declaration's own words). The output is a model-spec: the
-best-ratio candidate, minted whether the gate accepted it or not, with the
-verdict and every candidate's cost in `reduce-report.json`. A worse-fitting
-reduction is still a result; how much was lost is the number a reader needs.
+anywhere (the declaration's own words). The output is a model-spec: the LAST
+child the gate accepted (`emitted_rung`). A ladder walks on only from an
+accepted rung, so the rung it stops on may hold a candidate that was not
+accepted; that candidate is recorded in its rung, with its verdict and its
+whole document, and never displaces the model the walk had arrived at. When
+the FIRST rung's best candidate is not accepted there is no accepted child,
+and that candidate is minted with its verdict (`child_verdict` in
+`reduce-report.json`): a worse-fitting reduction is still a result, and how
+much was lost is the number a reader needs. Every candidate's cost is in the
+report either way.
 
 Refusals live at RUN time so that `--dry-run` computes an id for any
 parameter value, which is what `tcat-conform` probes.
 
-PARENT QUALITY (PI, 2026-10-11; tcat-campaign-coox#29). A reduction is a
+PARENT QUALITY (PI, 2026-10-11). A reduction is a
 statement about a fit that is an optimum, so a parent whose fit is not one is
 refused by name before any candidate is scored: any run with R2 below
 `PARENT_R2_MIN`, or a first-order optimality above `PARENT_OPTIMALITY_MAX`.
-Measured on the five B29 runs cold-started from `multistart=10`, run 4 (210 C)
-reached R2 = -0.21 and the ladder then accepted rungs relative to that non-fit.
+Measured on a set of real PRBS runs cold-started from a multistart, one run
+reached a NEGATIVE R2 and the ladder then accepted rungs relative to that non-fit.
 The optimiser's `converged` flag is deliberately NOT the gate (a budget-capped
 fit at an admissible trajectory is a fit; see `score.joint_verdict`); the
 number is. A report that predates the fields is taken as it was, with a note.
@@ -40,7 +46,7 @@ from tcat_tool.sdk.provenance import read_record
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
 from tcat_kinetics.thermo_model import spec_thermodynamics
-from tcat_kinetics._cli import _short_name
+from tcat_tool.sdk import short_name
 
 from . import network, propose, score
 
@@ -51,12 +57,13 @@ METHOD = "limit-ladder"
 REGISTRY = "reduction-methods"
 
 #: A parent run fitting worse than this is not an optimum to take limits of
-#: (B29 cold starts: run 4 at -0.21 is refused; run 1 at 0.861 is not).
+#: (on measured cold starts it refuses the run that did not fit and keeps the
+#: weakest one that did).
 PARENT_R2_MIN = 0.8
 #: scipy's first-order optimality (scaled gradient infinity norm) at the parent's
-#: optimum. Notebook 5 claims <= 1e-6 on a per-temperature parent; the joint
-#: parent of record on x86 sits at 1.5e-7, so a tighter floor would refuse the
-#: joint ladder of record for a last-decade difference the gate is not about.
+#: optimum. A converged per-temperature parent sits below this, and a joint
+#: parent within a decade of it, so a tighter floor would refuse a joint ladder
+#: for a last-decade difference the gate is not about.
 PARENT_OPTIMALITY_MAX = 1e-6
 
 
@@ -78,7 +85,7 @@ def _reduce_hashed(args, params: dict) -> dict:
     time, not here: a dry run must still compute an id. `target_parameters`
     bounds the answer. `step_tolerance` is declared hashed and is READ by the
     geodesic method alone; under `limit-ladder` a value would be hashed and
-    ignored, which fragile 47 forbids, so the run refuses it.
+    ignored, which the hashed-parameter rule forbids, so the run refuses it.
     """
     out = dict(params)
     if args.method is not None:
@@ -97,7 +104,7 @@ def _reduce_hashed(args, params: dict) -> dict:
 def _reduce_name(_args, inputs) -> str:
     stem = inputs[0].split("-20")[0] if inputs else "reduce"
     parts = [p for p in stem.split("-") if p not in ("spec",)]
-    return _short_name("-".join(parts)) if parts else "reduce"
+    return short_name("-".join(parts)) if parts else "reduce"
 
 
 def _read_spec(directory) -> dict:
@@ -132,7 +139,7 @@ def _require_method(ctx: RunContext) -> str:
     if "step_tolerance" in ctx.parameters:
         raise ToolError(
             "step_tolerance is a geodesic tolerance read by `mbam` alone; under "
-            f"{METHOD!r} it would enter the id and change nothing (fragile 47). Drop it.")
+            f"{METHOD!r} it would enter the id and change nothing: a hashed parameter must be read. Drop it.")
     return method
 
 
@@ -239,7 +246,10 @@ def _reduce(ctx: RunContext) -> None:
             f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
             f"evidence is a {'per-temperature' if joint else 'joint'} fit; a reduction is a "
             "statement about one parameterisation. Reduce against a fit of this specification.")
-    runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    try:
+        runs, settings = score.rebuild_runs(ctx.store, record, parent)
+    except score.EvidenceMismatch as exc:
+        raise ToolError(str(exc)) from exc
     ctx.log(f"parent {parent.spec_id}: {len(parent.steps)} steps, "
             + (f"{len(parent_document.get('free_parameters', []))} physical parameters, joint"
                if joint else f"{parent.n_constants} free constants")
@@ -293,8 +303,8 @@ def _reduce(ctx: RunContext) -> None:
         # by the parent pushed along the limit to the edge of its physical box;
         # otherwise the child relies on a regime the parent's bounds exclude.
         def check_reachable(candidate, sc, probe=False):
-            """Reachability, then the two verdicts it can turn into (tcat-campaign-coox#28,
-            PI 2026-10-12): a REACHABLE child that beats the parent beyond the gate's
+            """Reachability, then the two verdicts it can turn into
+            (PI 2026-10-12): a REACHABLE child that beats the parent beyond the gate's
             margin means the parent is not an optimum (`parent-not-optimal`; the
             campaign refits the parent from `reachability.parent_point`); and, for the
             joint WINNER (`probe`), an out-of-box optimum is checked against the
@@ -339,16 +349,31 @@ def _reduce(ctx: RunContext) -> None:
                 check_reachable(candidate, sc)
         scorable = [s for s in scored_all if np.isfinite(s.ratio)]
         if not scorable:
+            # Every candidate was refused as a rewrite or failed its refit. The rung is
+            # RECORDED -- each move with its verdict and the reason -- rather than left
+            # on stderr: a ladder that stopped here must say what it tried and why
+            # nothing could be scored.
+            for candidate, scored in zip(kept, scored_all):
+                rows.append(score.as_row(scored, evidence, proposed_from=candidate.proposed_from,
+                                         direction_scan_result=None))
+            reasons = "; ".join(f"{r['move']}{tuple(r['steps'])}: {r['verdict']}: "
+                                f"{r.get('message') or 'no message'}" for r in rows)
             if not rungs:
-                raise ToolError("no candidate could be refitted; see the log for each failure")
-            stop_reason = "no candidate of the last accepted rung could be refitted"
+                raise ToolError(f"no candidate could be refitted or written: {reasons}")
+            rungs.append({"parent_spec_id": document["spec_id"], "candidates": rows,
+                          "ranked_moves": ranking, "unsupported_limits": unsupported,
+                          "chosen": {"move": None, "steps": [], "verdict": NO_SCORABLE_CANDIDATE,
+                                     "ratio": None, "threshold": None, "reachability": None}})
+            stop_reason = (f"no candidate of rung {len(rungs)} could be refitted or written "
+                           f"({reasons})")
             break
         # Among candidates the GATE accepted, the one the data is most blind to
         # (the proposer's sensitivity), not the smallest ratio: between free
         # limits the ratio differences are the scoring optimiser's noise, and on
         # the joint ladder "smallest ratio" let an equilibration that blocks every
         # later species limit win on a fourth-decimal difference. No candidate
-        # accepted: the best ratio, so the rejection minted is the closest one.
+        # accepted: the best ratio, so the rejection recorded (and, on the first
+        # rung, minted) is the closest one.
         sensitivity = {id(sc): c.proposed_from.get("sensitivity", float("inf"))
                        for c, sc in zip(kept, scored_all)}
         accepted = [sc for sc in scorable if sc.verdict == "accepted"]
@@ -361,7 +386,7 @@ def _reduce(ctx: RunContext) -> None:
                 else min(scorable, key=lambda sc: sc.ratio))
         if joint:
             # Same rule as below, on the joint path: the scoring fits are
-            # residual-only since 2026-09-29 (handoff section 3), so the
+            # residual-only, so the
             # winner's geometry and intervals come from its guarded refit.
             try:
                 winner = candidate_of[id(best)]
@@ -382,18 +407,17 @@ def _reduce(ctx: RunContext) -> None:
         if not joint:
             # The winner's intervals and geometry come from a GUARDED refit; the
             # scoring fits carry none, by design.
-            # A guarded refit that cannot certify its trajectory (fragile 47: the
-            # fitter REFUSES an inadmissible multistart) is a verdict on the
-            # candidate, recorded and minted, never a crash -- measured 2026-09-28
-            # on the closure spec's equilibrate(4), whose derived K4 sits at
-            # 1e14-1e24 and makes the DAE row (K Pf - Pr)/(1 + K) degenerate.
+            # A guarded refit that cannot certify its trajectory (the fitter
+            # REFUSES an inadmissible multistart) is a verdict on the candidate,
+            # recorded (and on the first rung minted), never a crash -- met on a closure spec's
+            # equilibrate move, whose derived K is so large that the DAE row
+            # (K Pf - Pr)/(1 + K) goes degenerate.
             try:
                 winner = candidate_of[id(best)]
-                best = score.refit_with_guards(best, evidence)
+                best = score.refit_with_guards(best, evidence)     # re-judges the verdict
                 ctx.log(f"  winner {best.rewrite.move}{best.rewrite.steps} refitted with guards: "
                         f"ratio {best.ratio:.4f} -> {best.verdict}")
-                if best.verdict in ("accepted", "parent-not-optimal"):
-                    best.verdict = "accepted"          # re-judged on the guarded refit
+                if best.verdict == "accepted":
                     check_reachable(winner, best)
             except Exception as exc:                  # noqa: BLE001 -- recorded, never hidden
                 best.verdict = "refit-inadmissible"
@@ -438,20 +462,9 @@ def _reduce(ctx: RunContext) -> None:
         else:
             evidence = score.evidence_from_results(child, runs, best.results, settings)
             report = {"runs": [r.as_dict() for r in best.results]}
-    final = rungs[-1]
-    child_document = dict(final["child_document"])
-    child_document["derived_from"] = f"art://{ctx.inputs[0]}"
-    # The lineage the anchored refit reads must be relative to the INPUT
-    # specification, which is what `derived_from` names -- not to the last
-    # rung's parent (network.compose_lineage).
-    child_document["extensions"] = dict(child_document.get("extensions") or {})
-    child_document["extensions"]["parameter_lineage"] = network.compose_lineage(
-        [r["child_document"] for r in rungs])
-    child_document["derivation"] = (
-        "; then ".join(r["candidates"][_chosen_index(r)]["derivation"] for r in rungs)
-        if len(rungs) > 1 else final["candidates"][_chosen_index(final)]["derivation"])
-    child_document["provenance"] = ctx.artifact_id
-    child_document.setdefault("extensions", {})["artifact_id"] = ctx.artifact_id
+    emitted = emitted_rung(rungs)
+    final = rungs[emitted]
+    child_document = emitted_child_document(rungs, emitted, ctx.inputs[0], ctx.artifact_id)
 
     from tcat_data import validate_model_spec
 
@@ -472,7 +485,14 @@ def _reduce(ctx: RunContext) -> None:
                         + "; ".join(verified["errors"]))
     ctx.log(f"child {parsed.spec_id}: {len(parsed.steps)} steps, {parsed.n_constants} free "
             f"constants; verdict {final['chosen']['verdict']} (ratio {final['chosen']['ratio']:.4f} "
-            f"vs {final['chosen']['threshold']:.4f})")
+            f"vs {final['chosen']['threshold']:.4f}); rung {emitted + 1} of {len(rungs)}")
+    if emitted < len(rungs) - 1:
+        last = rungs[-1]["chosen"]
+        if last["move"] is None:
+            ctx.log(f"rung {len(rungs)}: {stop_reason}; recorded in its rung, nothing emitted")
+        else:
+            ctx.log(f"rung {len(rungs)}'s best candidate, {last['move']}{tuple(last['steps'])}, "
+                    f"was {last['verdict']}: recorded in its rung, not emitted")
 
     (ctx.workdir / "model-spec.json").write_text(
         json.dumps(child_document, indent=2) + "\n", encoding="utf-8")
@@ -489,8 +509,13 @@ def _reduce(ctx: RunContext) -> None:
         "target_parameters": target,
         "stop_reason": stop_reason,
         "rungs": rungs,
+        # The emitted model-spec: the last ACCEPTED child, or the first rung's
+        # candidate with its verdict when the gate accepted nothing.
         "child_spec_id": child_document["spec_id"],
         "child_n_free_constants": parsed.n_constants,
+        "child_verdict": final["chosen"]["verdict"],
+        "child_rung": emitted + 1,
+        "accepted_rungs": sum(1 for r in rungs if r["chosen"]["verdict"] == "accepted"),
         "derivation": child_document["derivation"],
     }
     (ctx.workdir / "reduce-report.json").write_text(
@@ -503,6 +528,52 @@ def _reduce(ctx: RunContext) -> None:
                 f"{seed['seed_of']} from (pass this artifact to tcat-fit as its parent seed)")
 
 
+#: The verdict of a rung on which every candidate was refused as a rewrite or failed
+#: its refit: recorded with each candidate's own verdict and reason, never emitted.
+NO_SCORABLE_CANDIDATE = "no-scorable-candidate"
+
+
+def emitted_rung(rungs: list) -> int:
+    """Index of the rung whose chosen child is the model-spec this run emits.
+
+    The last rung the gate ACCEPTED. The ladder takes a further rung only from
+    an accepted one, so a rung that was not accepted is always the one it stops
+    on, and until 2026-11-11 that rung's candidate was what the artifact
+    carried: a ladder that accepted a limit and then met a rejection emitted
+    the REJECTED child as `model-spec.json` and named it at the top of the
+    report, beside a `stop_reason` saying it had been rejected. A reader who
+    refitted the artifact was fitting a model the gate had refused.
+
+    With no accepted rung there is no accepted child: the answer is the first
+    rung, whose best candidate is minted with its verdict, as the declaration
+    asks (a reduction that fits worse than its parent is still a result).
+    """
+    accepted = [i for i, rung in enumerate(rungs) if rung["chosen"]["verdict"] == "accepted"]
+    return accepted[-1] if accepted else 0
+
+
+def emitted_child_document(rungs: list, index: int, input_artifact: str, artifact_id: str) -> dict:
+    """The model-spec of rung `index`, described relative to the tool's INPUT.
+
+    `derived_from` names the input specification, so the lineage an anchored
+    refit reads and the derivation a reader follows are composed over the rungs
+    walked to reach this child -- and over no rung after it
+    (network.compose_lineage: each rewrite records its constants against its
+    immediate parent only).
+    """
+    walked = rungs[:index + 1]
+    document = dict(walked[-1]["child_document"])
+    document["derived_from"] = f"art://{input_artifact}"
+    document["extensions"] = dict(document.get("extensions") or {})
+    document["extensions"]["parameter_lineage"] = network.compose_lineage(
+        [r["child_document"] for r in walked])
+    document["derivation"] = "; then ".join(
+        r["candidates"][_chosen_index(r)]["derivation"] for r in walked)
+    document["provenance"] = artifact_id
+    document["extensions"]["artifact_id"] = artifact_id
+    return document
+
+
 #: Written beside reduce-report.json when the ladder stops `parent-not-optimal`.
 PARENT_SEED_FILE = "parent-seed.json"
 
@@ -510,7 +581,7 @@ PARENT_SEED_FILE = "parent-seed.json"
 def parent_seed_document(rungs: list, runs: list, input_spec_artifact: str) -> dict | None:
     """The point to refit a non-optimal parent from, as tcat-fit reads an anchor.
 
-    Contract 0.8.0 (tcat-campaign-coox#28; PI, 2026-10-12): a rung stops
+    Contract 0.8.0 (PI, 2026-10-12): a rung stops
     `parent-not-optimal` when a reachable child fits better than the parent, and
     `reachability.parent_point` is the parent pushed along the limit to the edge
     of its box. tcat-fit takes this artifact as its `parent_seed` input, so the
@@ -570,12 +641,14 @@ REDUCE = Tool(
             "intermediate quasi-steady (merged, lumped, or Briggs-Haldane) -- chosen\n"
             "from the fit's flat directions, refitted warm, and gated by the F-form\n"
             "likelihood ratio at the effective sample size. Nothing is made\n"
-            "irreversible: that limit breaks the cycle constraint (fragile 51)."),
+            "irreversible: that limit breaks the cycle constraint."),
     run=_reduce,
     min_inputs=2,
     max_inputs=2,
     add_arguments=_reduce_arguments,
     hashed_parameters=_reduce_hashed,
+    # The declaration's three parameters; any other --param key is refused by name.
+    known_parameters="declaration",
     artifact_name=_reduce_name,
     default_durability="durable",
     notes="tcat-reduce. Prototype of the limit-ladder method on the gradientless path.",

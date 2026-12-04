@@ -23,12 +23,13 @@ they are not quite; the per-run ratios are carried so a reader can disagree.
 
 `LEVEL` and `SCORE_MULTISTART` are constants of the `limit-ladder` method: a
 different level or budget is a different procedure, and would be a different
-registry name (CLAUDE.md fragile 22).
+registry name.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -37,6 +38,7 @@ from tcat_kinetics import data as _data
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics.integrate import NEWTON_ADMISSIBLE
 from tcat_fit import fit as _fit
+from tcat_fit.parallel import sum_of_squares
 from tcat_fit import threshold as _threshold
 
 from .network import Rewrite
@@ -48,18 +50,18 @@ LEVEL = 0.95
 SCORE_MAX_NFEV = 150
 #: The joint scoring budget. A joint candidate starts at the embedding point
 #: by lineage (`joint.warm_start_from_parent`) and a joint residual is three
-#: integrations; measured 5-7 min per candidate WITH the guards at 150. The
+#: integrations; measured at minutes per candidate WITH the guards at 150. The
 #: PI's instruction (2026-09-28): residual only, ~50 evaluations; the winner is
 #: refitted with the guards on (`refit_with_guards_joint`).
 SCORE_MAX_NFEV_JOINT = 50
 #: Candidates are refitted in separate processes -- JAX on CPU leaves most cores
 #: idle on these small solves, and the candidates are independent.
 SCORE_WORKERS = 4
-#: Random starts beside the embedding seed. ONE, measured: a start costs ~20 s
-#: per run on B29 and a candidate carries the fitter's full post-fit guards, so
-#: three random starts put a rung at an hour; the seed is the start that means
-#: something (the child at the parent's optimum) and the random one is the guard
-#: against its basin.
+#: Random starts beside the embedding seed. ONE, measured: a start costs tens
+#: of seconds per run on real data and a candidate carries the fitter's full
+#: post-fit guards, so three random starts put a rung at an hour; the seed is
+#: the start that means something (the child at the parent's optimum) and the
+#: random one is the guard against its basin.
 SCORE_MULTISTART = 1
 #: The recomputed parent RSS must agree with the reported one to this relative
 #: tolerance. The reported value was computed by the same integrator at the same
@@ -86,7 +88,7 @@ class ParentEvidence:
 
     @property
     def rss_total(self) -> float:
-        return float(sum(self.rss_recomputed))
+        return math.fsum(self.rss_recomputed)
 
     @property
     def n_parameters(self) -> int:
@@ -122,33 +124,26 @@ class ParentEvidence:
 def rebuild_runs(store, record: dict, mech, *, observed_species: str = "CO2") -> tuple[list, dict]:
     """The fit's runs, from the artifacts and settings its provenance names.
 
-    Inputs after the specification are data; an input carrying `report.json`
-    and no `dataset.json` was the fit's warm-start anchor and is skipped, as
-    the fitter skips it.
-
-    The anchor is a SEED: recorded, but not needed (PI, 2026-10-01). So it is
-    recognised without its bytes when the store lacks it: an absent input minted
-    by the same tool as the evidence fit is that fit's anchor, because a fit takes
-    fits only as anchors, never as data. Any other absent input still fails, since
-    the residual cannot be rebuilt without it (tcat-store-dataerai#16).
+    Inputs are sorted by the one classifier every tool shares
+    (`tcat_kinetics.data.classify_fit_inputs`): after the specification, a fit
+    anchor, a reduction rung's parent seed, or a seed the store lacks (a seed is
+    recorded, not needed) is skipped as the fitter skipped it; everything else is
+    data, and missing data is refused by name.
     """
     from pathlib import Path
 
     settings = dict(record.get("parameters", {}))
     dt = float(settings.get("dt", 0.05))
-    own_tool = str(record.get("artifact_id", "")).split("-", 1)[0]
+    try:
+        sorted_inputs = _data.classify_fit_inputs(store, record)
+    except _data.FitInputsError as exc:
+        raise EvidenceMismatch(str(exc)) from None
     runs = []
-    for artifact_id in record["inputs"][1:]:
-        if own_tool and artifact_id.split("-", 1)[0] == own_tool and not store.exists(artifact_id):
-            continue
+    for artifact_id in sorted_inputs.data:
         directory = Path(store.get(artifact_id))
-        if not (directory / "dataset.json").exists() and (directory / "report.json").exists():
-            continue
         document = _data.read_dataset_document(directory)
         table = _data.read_table(directory)
         runs.append(_data.run_from(mech, document, table, dt, observed_species))
-    if not runs:
-        raise EvidenceMismatch("the fit's provenance names no data artifact after the specification")
     if settings.get("start_time") is not None or settings.get("end_time") is not None:
         # the same window the fitter applied, or the parent's residual is recomputed on
         # different data and the evidence check fails for a reason that is not the fit
@@ -184,7 +179,7 @@ def parent_evidence(mech, runs: list, report: dict, settings: dict) -> ParentEvi
         plain = _plain_residual(mech, run, settings)
         vector = [by_name[n] for n in mech.constant_names] + [float(entry["log10_scale"])]
         residual = plain(vector)
-        rss = float(residual @ residual)
+        rss = sum_of_squares(residual)
         want = float(entry["residual_sum_of_squares"])
         if not np.isclose(rss, want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
             raise EvidenceMismatch(
@@ -212,7 +207,7 @@ def evidence_from_results(mech, runs: list, results: list, settings: dict) -> Pa
         residual = plain(vector)
         log10.append(dict(zip(mech.constant_names, map(float, result.log10_k))))
         scales.append(float(result.log10_scale))
-        rss.append(float(residual @ residual))
+        rss.append(sum_of_squares(residual))
         n_eff.append(_threshold.effective_n([residual]))
         fns.append(plain)
     return ParentEvidence(mech=mech, runs=runs, settings=settings, log10=log10,
@@ -241,7 +236,7 @@ class JointEvidence:
 
     @property
     def rss_total(self) -> float:
-        return float(sum(self.rss_recomputed))
+        return math.fsum(self.rss_recomputed)
 
     @property
     def n_parameters(self) -> int:
@@ -326,11 +321,11 @@ def joint_evidence(mech, runs: list, report: dict, settings: dict) -> JointEvide
             f"toolchain builds for {mech.spec_id}: {list(model.names)}")
     theta = np.asarray(report["theta"], dtype=float)
     residuals = joint_residuals(model, theta)
-    recomputed = [float(r @ r) for r in residuals]
+    recomputed = [sum_of_squares(r) for r in residuals]
     want = float(report["rss"])
-    if not np.isclose(sum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
+    if not np.isclose(math.fsum(recomputed), want, rtol=RSS_AGREEMENT_RTOL, atol=0.0):
         raise EvidenceMismatch(
-            f"the joint parent's residual at its recorded optimum recomputes to {sum(recomputed):.10g} "
+            f"the joint parent's residual at its recorded optimum recomputes to {math.fsum(recomputed):.10g} "
             f"against the reported {want:.10g}; this toolchain does not reproduce the fit it is "
             "asked to reduce against. Refit the parent under the installed tools and reduce against that.")
     n_eff = [_threshold.effective_n([r]) for r in residuals]
@@ -349,7 +344,7 @@ def joint_report(result, model) -> dict:
 def joint_verdict(rss: float, certificate, ratio: float, threshold: float) -> tuple[str, str]:
     """The gate on a joint refit, in one place so a test can read it.
 
-    Certificate first (an unconverged trajectory is not evidence, fragile 47),
+    Certificate first (an unconverged trajectory is not evidence),
     then the F-form ratio. The optimiser's own `converged` flag is NOT a gate,
     exactly as on the per-temperature path: a budget-capped fit at an
     admissible trajectory is a fit, and until 2026-09-29 this rule read
@@ -373,7 +368,7 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
     Residual only (`guards=False`), like the per-temperature scorer: the
     winner is refitted with the guards on by `refit_with_guards_joint`. The
     gate is the same as the per-temperature one -- the integrator's certificate
-    first (an unconverged trajectory is not evidence, fragile 47), then the
+    first (an unconverged trajectory is not evidence), then the
     F-form threshold. Until 2026-09-29 the joint path checked no certificate,
     and its verdict line read `not converged and ratio > 1`, which Python
     parses as `A or (B and C)`: an unconverged child with a ratio below one
@@ -396,9 +391,10 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
         result = _joint.fit_joint(child_model, x0, n_multistart=multistart,
                                   max_nfev=min(int(evidence.settings.get("max_nfev", 600)),
                                                SCORE_MAX_NFEV_JOINT),
-                                  seed_label=f"{child.spec_id}:reduce", guards=False)
+                                  seed_label=f"{child.spec_id}:reduce", guards=False,
+                                  pins=joint_scale_pins(evidence.settings, evidence.runs))
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
-        # the joint fitter refuses non-solutions by raising (fragile 47), which is a
+        # the joint fitter refuses non-solutions by raising, which is a
         # verdict on the candidate, not a failure of the machinery
         scored.verdict = "refit-inadmissible" if "INADMISSIBLE" in str(exc) else "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -407,8 +403,8 @@ def score_candidate_joint(rewrite: Rewrite, evidence: JointEvidence, *, level: f
         return scored
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])
-    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
     scored.verdict, scored.message = joint_verdict(
         result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
     if scored.message:
@@ -427,11 +423,11 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
     ONE descent from the same warm start the scoring used (the embedding point,
     `joint.warm_start_from_parent`), at the full budget with the guards on --
     never a second `least_squares` restarted from the scoring fit's end point.
-    That restart decided notebook 5's rung 2 (tcat-campaign-coox#28,
-    basin-probe-2026-10-11/CLI-REPLAY.md): from the identical scored point,
-    arm64 moved 23 units along a flat direction and stayed in the box (ratio
-    0.99999), x86 walked 266 units into a better basin outside it (0.8737); a
-    single 600-evaluation descent from the warm start gave 0.99999 on both.
+    That restart once decided a rung by platform: from the identical scored
+    point, arm64 moved a short way along a flat direction and stayed in the
+    box, x86 walked an order of magnitude further into a better basin outside
+    it; a single full-budget descent from the warm start gave the same answer on
+    both.
     (`fit_joint`'s own restart-at-winner rounds do not run on these models: they
     carry linear constraints, and the rounds are skipped there.)"""
     from tcat_kinetics.thermo_model import build_from_spec
@@ -445,11 +441,12 @@ def refit_with_guards_joint(scored: ScoredCandidate, evidence: JointEvidence, *,
     result = _joint.fit_joint(child_model, x0,
                               n_multistart=multistart,
                               max_nfev=int(evidence.settings.get("max_nfev", 600)),
-                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True)
+                              seed_label=f"{child.spec_id}:reduce:guarded", guards=True,
+                              pins=joint_scale_pins(evidence.settings, evidence.runs))
     scored.results = [result]
     scored.log10_scale = float(result.theta[-1])
-    scored.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
     scored.verdict, scored.message = joint_verdict(
         result.rss, result.newton_residual_max, scored.ratio, scored.threshold)
     return scored
@@ -461,7 +458,7 @@ def evidence_from_joint_result(child, runs: list, result, settings: dict) -> Joi
 
     model = build_from_spec(child, runs, solver=settings.get("solver"))
     residuals = joint_residuals(model, result.theta)
-    rss = [float(r @ r) for r in residuals]
+    rss = [sum_of_squares(r) for r in residuals]
     return JointEvidence(mech=child, runs=runs, settings=settings, model=model,
                          theta=np.asarray(result.theta, dtype=float), rss_reported=[float(result.rss)],
                          rss_recomputed=rss, n_eff=[_threshold.effective_n([r]) for r in residuals])
@@ -490,7 +487,7 @@ def direction_scan(evidence: ParentEvidence, loadings: dict[str, float]) -> dict
         rows = []
         for step in SCAN_DECADES:
             r = plain(base + step * v)
-            rss = float(r @ r) if np.isfinite(r).all() else float("nan")
+            rss = sum_of_squares(r) if np.isfinite(r).all() else float("nan")
             rows.append(rss / evidence.rss_recomputed[i])
         out["ratio_by_run"][run.label] = rows
     return out
@@ -537,6 +534,65 @@ def _with_derived(mech, run, log10: dict) -> dict:
     return out
 
 
+def per_temperature_verdict(results, ratio: float, threshold: float) -> tuple[str, str]:
+    """The per-temperature gate: one function, read by the scoring fit AND the
+    winner's guarded refit, so the two cannot judge a child by different rules
+    (`joint_verdict` is its joint twin).
+
+    The certificate comes before the ratio: a refit whose trajectory is not a
+    solution of the equations on any run is `refit-inadmissible` whatever its
+    residual says, because an unconverged trajectory can fit better than any
+    solution. Otherwise the F-form threshold decides; a ratio that is not a
+    number fails it.
+
+    Until 2026-11-12 only the scoring fit was judged. The guarded refit -- the
+    fit whose constants and intervals the report carries and the next rung
+    reads -- updated the ratio and kept the scoring verdict, and the tool then
+    stamped it `accepted`: a winner whose guarded refit missed the threshold or
+    the certificate was reported accepted on the strength of a different fit.
+    """
+    inadmissible = [r.label for r in results
+                    if r.newton_residual_max is None or not np.isfinite(r.newton_residual_max)
+                    or r.newton_residual_max > NEWTON_ADMISSIBLE
+                    or not np.isfinite(r.residual_sum_of_squares)]
+    if inadmissible:
+        return ("refit-inadmissible",
+                f"the refit's trajectory is not a solution of the equations on "
+                f"{inadmissible} (certificate above {NEWTON_ADMISSIBLE:g})")
+    if np.isfinite(ratio) and ratio <= threshold:
+        return "accepted", ""
+    return "rejected", ""
+
+
+def parent_scale(settings: dict) -> str:
+    """The parent fit's `scale` policy, as its provenance recorded it (absent = the
+    fitter's default, `fitted`). A child refit under another policy would be scored
+    against a parent it does not nest in: a held scale fitted free (or a free one
+    held) moves the residual for a reason that is not the limit being tested."""
+    scale = settings.get("scale", "fitted")
+    try:
+        _fit.resolve_scale(scale)
+    except ValueError as exc:
+        raise EvidenceMismatch(f"the parent fit's recorded scale: {exc}") from None
+    return scale
+
+
+def joint_scale_pins(settings: dict, runs) -> dict | None:
+    """The joint fitter's pins for the parent's `scale` policy, exactly as tcat-fit
+    builds them: `physical` holds the campaign's physical scale, a number holds that
+    value, `fitted` holds nothing."""
+    policy, value = _fit.resolve_scale(parent_scale(settings))
+    if policy == "fitted":
+        return None
+    if policy == "value":
+        return {"log10_scale": value}
+    physical = _data.campaign_physical_scale(runs)
+    if physical is None:
+        raise EvidenceMismatch("the parent fit held scale=physical, and the rebuilt runs' "
+                               "records do not all state the physical site-count scale")
+    return {"log10_scale": physical}
+
+
 def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float = LEVEL,
                     multistart: int = SCORE_MULTISTART, log=None) -> ScoredCandidate:
     """Refit the child warm from the parent and apply the gate."""
@@ -563,7 +619,8 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
             child, evidence.runs, n_multistart=multistart,
             max_nfev=min(int(settings.get("max_nfev", 400)), SCORE_MAX_NFEV),
             censoring=settings.get("censoring", "ignore"),
-            seeds=seeds, solver=settings.get("solver"), guards=False)
+            seeds=seeds, solver=settings.get("solver"), guards=False,
+            scale=parent_scale(settings))
     except Exception as exc:                          # noqa: BLE001 -- recorded, never hidden
         scored.verdict = "refit-failed"
         scored.message = f"{type(exc).__name__}: {exc}"
@@ -573,19 +630,8 @@ def score_candidate(rewrite: Rewrite, evidence: ParentEvidence, *, level: float 
     scored.results = list(results)
     scored.log10_scale = float(log10_scale)
     scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
-    inadmissible = [r.label for r in results
-                    if r.newton_residual_max is None or not np.isfinite(r.newton_residual_max)
-                    or r.newton_residual_max > NEWTON_ADMISSIBLE
-                    or not np.isfinite(r.residual_sum_of_squares)]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
-    if inadmissible:
-        scored.verdict = "refit-inadmissible"
-        scored.message = (f"the refit's trajectory is not a solution of the equations on "
-                          f"{inadmissible} (certificate above {NEWTON_ADMISSIBLE:g})")
-    elif scored.ratio <= scored.threshold:
-        scored.verdict = "accepted"
-    else:
-        scored.verdict = "rejected"
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
+    scored.verdict, scored.message = per_temperature_verdict(results, scored.ratio, scored.threshold)
     if log:
         log(f"  {rewrite.move}{rewrite.steps}: ratio {scored.ratio:.4f} vs threshold "
             f"{scored.threshold:.4f} -> {scored.verdict}")
@@ -602,9 +648,12 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
     end point. A restart re-initialises the trust region at a point the first
     descent stopped at on `ftol`, and on a ridge spanning >20 decades its first
     steps depend on the last bits of that point: measured 2026-10-12 on the joint
-    path (tcat-campaign-coox#28, basin-probe-2026-10-11/CLI-REPLAY.md), the
-    restart stayed in the box on arm64 and walked 266 units into another basin on
-    x86, while a single descent from the warm start agreed on both."""
+    path, the restart stayed in the box on arm64 and walked far into another
+    basin on x86, while a single descent from the warm start agreed on both.
+
+    The verdict is re-judged here by `per_temperature_verdict`, the scoring
+    path's own gate: the report quotes this fit, so this fit is what passes or
+    fails."""
     child = scored.child
     seeds = [np.asarray([warm[n] for n in child.constant_names] + [evidence.log10_scale[i]],
                         dtype=float)
@@ -613,11 +662,14 @@ def refit_with_guards(scored: ScoredCandidate, evidence: ParentEvidence, *,
         child, evidence.runs, n_multistart=multistart,
         max_nfev=int(evidence.settings.get("max_nfev", 400)),
         censoring=evidence.settings.get("censoring", "ignore"),
-        seeds=seeds, solver=evidence.settings.get("solver"), guards=True)
+        seeds=seeds, solver=evidence.settings.get("solver"), guards=True,
+        scale=parent_scale(evidence.settings))
     scored.results = list(results)
     scored.log10_scale = float(log10_scale)
     scored.rss_child = [float(r.residual_sum_of_squares) for r in results]
-    scored.ratio = float(sum(scored.rss_child)) / evidence.rss_total
+    scored.ratio = math.fsum(scored.rss_child) / evidence.rss_total
+    # re-judged on THIS fit, by the same gate as the scoring fit
+    scored.verdict, scored.message = per_temperature_verdict(results, scored.ratio, scored.threshold)
     return scored
 
 
@@ -674,7 +726,7 @@ def _score_in_worker(rewrite, evidence, level, multistart):
 
 def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: dict,
            direction_scan_result: dict | None) -> dict:
-    """One report row, READ from the objects (CLAUDE.md fragile 48)."""
+    """One report row, READ from the objects, never stamped as literals."""
     rw = scored.rewrite
     row = {
         "move": rw.move,
@@ -689,7 +741,7 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
         "rss_parent": {"reported": evidence.rss_reported, "recomputed": evidence.rss_recomputed,
                        "total": evidence.rss_total},
         "rss_child": {"per_run": scored.rss_child,
-                      "total": float(sum(scored.rss_child)) if scored.rss_child else None},
+                      "total": math.fsum(scored.rss_child) if scored.rss_child else None},
         "ratio": scored.ratio if np.isfinite(scored.ratio) else None,
         "ratio_by_run": [c / p for c, p in zip(scored.rss_child, evidence.rss_recomputed)],
         "n_eff": evidence.n_eff,
@@ -734,6 +786,10 @@ def as_row(scored: ScoredCandidate, evidence: ParentEvidence, *, proposed_from: 
                                         if r.newton_residual_max is not None else None),
                 "jacobian_source": r.jacobian_source,
                 "identifiable": [bool(b) for b in r.identifiable],
+                # constants determined only through the anchor's held scale, which
+                # the anchor did not identify: not counted identifiable above
+                "conditional_on": {str(k): list(v)
+                                   for k, v in (getattr(r, "conditional_on", None) or {}).items()},
                 "multistart_total": int(r.multistart_total),
                 "multistart_refused": int(r.multistart_refused),
                 "geometry": r.geometry,
@@ -831,8 +887,8 @@ def _box_distance(p0, F, lo, hi, ineq=None, names=None) -> dict:
 #: same margin BELOW is the smallest improvement this test can tell from noise.
 #: And a REACHABLE child is a point of the parent's own box (the parent pushed to
 #: the edge reproduces it), so the parent's family contains that fit: the parent
-#: fit stopped short of its floor (tcat-campaign-coox#28: reachable children up to
-#: 11 % better than notebook 5's rung-1 parent).
+#: fit stopped short of its floor (met on measured data: reachable children
+#: clearly better than the parent they were limits of).
 def parent_not_optimal(scored: ScoredCandidate) -> bool:
     reach = scored.reachability or {}
     return bool(reach.get("reachable") and np.isfinite(scored.ratio)
@@ -860,7 +916,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                 "message": "no limit direction to test"}
     joint = getattr(evidence, "kind", None) == "joint"
     child_mech = mech_mod.from_document(scored.rewrite.document)
-    rss_child = float(sum(scored.rss_child))
+    rss_child = math.fsum(scored.rss_child)
     rss_edge, ts = 0.0, []
     if joint:
         from tcat_kinetics.thermo_model import build_from_spec
@@ -897,7 +953,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                                "parent's box" + (f" (off by up to {dist['max_fraction_of_box']:.3g} of "
                                f"a box width: {', '.join(list(dist['violated'])[:4])})"
                                if dist.get("computed") else "")}
-        rss_edge = float(sum(float(r @ r) for r in joint_residuals(parent, point)))
+        rss_edge = math.fsum(sum_of_squares(r) for r in joint_residuals(parent, point))
         ts.append(t)
         parent_point = {"parameters": list(parent.names), "values": [float(v) for v in point]}
     else:
@@ -926,7 +982,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
                                   + [float(scored.results[i].log10_scale)]})
             plain = _plain_residual(evidence.mech, run, evidence.settings)
             r = plain(np.concatenate([point, [scored.results[i].log10_scale]]))
-            rss_edge += float(r @ r)
+            rss_edge += sum_of_squares(r)
             ts.append(t)
     ratio = rss_edge / rss_child if rss_child > 0 else float("inf")
     ok = bool(np.isfinite(ratio) and ratio <= scored.threshold)
@@ -946,7 +1002,7 @@ def reachability(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
 def in_box_probe(scored: ScoredCandidate, evidence, direction: dict, free=(), gain=None) -> dict:
     """The child's in-box basin, for a joint winner whose optimum left the box.
 
-    PI design, 2026-10-11 (tcat-campaign-coox#28): when the winner's reachability
+    PI design, 2026-10-11: when the winner's reachability
     LP is infeasible, refit the child ALSO from the in-box embedding point -- the
     parent's optimum pushed along the limit to the edge of its box, embedded in the
     child -- as one descent at the full budget, guards off. If that child passes the
@@ -981,8 +1037,8 @@ def in_box_probe(scored: ScoredCandidate, evidence, direction: dict, free=(), ga
     probe = ScoredCandidate(rewrite=scored.rewrite, level=scored.level, multistart=1)
     probe.threshold, probe.n_removed = scored.threshold, scored.n_removed
     probe.results = [result]
-    probe.rss_child = [float(r @ r) for r in joint_residuals(child_model, result.theta)]
-    probe.ratio = float(sum(probe.rss_child)) / evidence.rss_total
+    probe.rss_child = [sum_of_squares(r) for r in joint_residuals(child_model, result.theta)]
+    probe.ratio = math.fsum(probe.rss_child) / evidence.rss_total
     probe.verdict, probe.message = joint_verdict(
         result.rss, result.newton_residual_max, probe.ratio, probe.threshold)
     reach = reachability(probe, evidence, direction, free, gain) if probe.verdict == "accepted" else None

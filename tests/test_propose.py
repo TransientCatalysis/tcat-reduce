@@ -263,7 +263,7 @@ def test_the_joint_vocabulary_moves_a_steps_speed_through_its_prefactor():
 
 
 def test_the_saturated_surface_null_direction_proposes_the_vacancy_limit():
-    """The 186 C finding: after merge(4,5) the exact null direction is
+    """The saturated-surface finding: after merge(4,5) the exact null direction is
     k1 + k2 + k3 (every site-consuming term faster, the vacancy smaller)."""
     from tcat_reduce.propose import candidates_from_evidence
 

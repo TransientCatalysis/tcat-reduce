@@ -229,10 +229,10 @@ def record_lineage(child: dict, renamed: dict, added: dict) -> None:
 
     Unhashed (extensions is the designated prose slot) and ignored by
     validation; read by `tcat-fit`'s anchor seeding so a child starts at the
-    EMBEDDING POINT under any move. Found necessary on the notebook's rung 4: a
-    lumped constant (K4 k5) had no rule, was seeded at its lower bound, and the
-    anchored refit landed at R2 -0.5 while the tool's own scoring fit sat at
-    the parent's residual.
+    EMBEDDING POINT under any move. Found necessary on a measured ladder: a
+    lumped constant had no rule, was seeded at its lower bound, and the
+    anchored refit landed at a negative R2 while the tool's own scoring fit sat
+    at the parent's residual.
     """
     lineage = {}
     for parent_name, child_name in renamed.items():
@@ -365,11 +365,40 @@ def _render_equation(gas_left, counts_left, sites_left, gas_right, counts_right,
 
 # ---------------------------------------------------------------- the moves
 
+def require_independent_equilibria(mech, positions) -> None:
+    """Refuse a set of equilibrated steps whose surface stoichiometry is dependent.
+
+    Equilibrating every step of a closed cycle (CO adsorption, O2 adsorption and the
+    surface reaction of an oxidation, all three) leaves one equilibrium relation the
+    product of the others: one multiplier is undetermined and the DAE's Jacobian is
+    singular, so the child cannot be integrated. The integrator refuses such a
+    mechanism; refusing the REWRITE here makes it a recorded `rewrite-refused` with
+    this reason, at proposal, instead of a refit failure found after a scoring pass.
+    The test is the integrator's own: the adsorbate stoichiometry of the equilibrated
+    steps must have full column rank."""
+    positions = sorted(set(positions))
+    S = np.zeros((len(mech.adsorbates), len(positions)))
+    for col, position in enumerate(positions):
+        step = mech.steps[position]
+        for idx, stoich in step["reactants"].items():
+            S[idx, col] -= stoich
+        for idx, stoich in step["products"].items():
+            S[idx, col] += stoich
+    rank = int(np.linalg.matrix_rank(S)) if S.size else 0
+    if rank < len(positions):
+        raise ValueError(
+            f"equilibrate: steps {[p + 1 for p in positions]} would all be quasi-equilibrated, "
+            f"and their surface stoichiometry is dependent (rank {rank} of {len(positions)}): "
+            "one equilibrium relation is the product of the others (a closed cycle at "
+            "equilibrium carries no net rate), so the child is not integrable")
+
+
 def equilibrate(document: dict, step_number: int) -> Rewrite:
     """k_i, k_-i -> inf at fixed K_i = k_i / k_-i: the step becomes a constraint."""
     parent = mech_mod.from_document(document)
     step = _step(document, step_number)
     i = step_number
+    require_independent_equilibria(parent, list(parent.equilibrated_steps) + [i - 1])
     constraint = step.get("constraint") or {}
     closure = constraint.get("kind") == "thermodynamic_closure" and not constraint.get("equilibrated")
     if not closure:
@@ -416,7 +445,7 @@ def equilibrate(document: dict, step_number: int) -> Rewrite:
     # holds whatever Q is) -- and the rate law then describes nothing. Until
     # this fix the block stayed and the parser packed its Q as a free constant
     # that no row read: a dead parameter, counted against the F-gate and
-    # fitted to noise (notebook 5, joint rung 3). The block goes, and its
+    # fitted to noise (found on a joint ladder). The block goes, and its
     # constants with it: three parameters -> one K.
     rate_law = child["mechanism"]["steps"][i - 1].pop("rate_law", None) or {}
     dead_q = [t["constant"] for t in (rate_law.get("denominator") or {}).get("terms", [])
@@ -1017,8 +1046,8 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
     flat direction `vanish_direction` names -- so ONE term, the reference,
     loses its constant (the parameter the move removes) and every other scaled
     term keeps its NAME with the value k / k_ref^p. For the vacancy that is the
-    saturated-surface limit (k1 + k2 + k3 on the 186 C CO-oxidation fit,
-    2026-09-29); for an adsorbate it is the quasi-steady state of an
+    saturated-surface limit (every site-consuming constant of a CO-oxidation
+    fit, 2026-09-29); for an adsorbate it is the quasi-steady state of an
     intermediate with any number of producers and consumers, including a
     quadratic one (O* from `O2* + * <=> 2 O*` and `CO* + O* -> CO2 + 2 *`),
     which `merge` and `qss` (one producer, one consumer) cannot write.

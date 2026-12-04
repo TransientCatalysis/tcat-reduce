@@ -26,8 +26,8 @@ SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
 CLOSURE = SPECS / "model-spec-co-ox-reversible.json"
 pytestmark = pytest.mark.skipif(not CLOSURE.exists(), reason="spec examples not generated")
 
-#: Near the 186 C closure fit: a CO-covered surface, O* and CO2* short-lived.
-BASE = {"k1": 6.8, "k_1": 1.1, "k2": 5.2, "k_2": 1.0, "k3": 4.0, "k_3": 6.0,
+#: Invented round constants (log10): a CO-covered surface, O* and CO2* short-lived.
+BASE = {"k1": 7.0, "k_1": 1.0, "k2": 5.0, "k_2": 1.0, "k3": 4.0, "k_3": 6.0,
         "k4": 5.5, "k5": 11.0, "k_5": 0.0}
 
 

@@ -185,7 +185,7 @@ def test_apply_dispatches_by_move_name_and_refuses_an_unknown_one():
 # ---------------------------------------------------------------- lump (cross-step)
 
 def _rung3():
-    """The notebook's rung-3 mechanism: S4 equilibrated, S2 and S5 irreversible."""
+    """A mid-ladder mechanism: S4 equilibrated, S2 and S5 irreversible."""
     doc = network.equilibrate(_parent(), 4).document
     doc = network.make_irreversible(doc, 2).document
     return network.make_irreversible(doc, 5).document
@@ -237,7 +237,7 @@ def test_the_lumped_child_validates_against_the_data_standard():
 
 
 def test_an_equilibrated_producer_is_lumpable_and_never_mergeable():
-    """Found on the notebook's rung 4: `merge(4, 5)` was proposed on a mechanism whose
+    """Found on a measured ladder: `merge(4, 5)` was proposed on a mechanism whose
     S4 is equilibrated (no forward constant to keep), and the rewrite's renumbering
     disagreed with the parser. That intermediate is `lump`'s case."""
     doc = _rung3()
@@ -467,7 +467,7 @@ def test_equilibrating_a_briggs_haldane_step_removes_its_dead_denominator_consta
     holds whatever Q is: equilibrating it is a valid limit (PI, 2026-09-29) and
     the rate law then describes nothing. Until this test the block stayed and
     the parser packed Q as a free constant no row read -- a dead parameter
-    counted against the F-gate (notebook 5, joint rung 3)."""
+    counted against the F-gate (found on a joint ladder)."""
     from tcat_kinetics import mechanism as mech_mod
     from tcat_reduce import qss
 
@@ -619,3 +619,34 @@ def test_physical_branch_skips_points_where_no_root_is_a_coverage_and_refuses_ti
     near, far = {t: k / 10}, {t: 10 * k}
     assert network._physical_branch([far, near], {"X": t}, {}, {1: k}) is near
     assert network._physical_branch([near, dict(near)], {"X": t}, {}, {1: k}) is None
+
+
+LH3 = {
+    "schema_version": "0.9.0", "spec_id": "lh3", "family": "microkinetic", "name": "LH3",
+    "parameter_transform": "log10",
+    "mechanism": {
+        "sites": [{"name": "*", "density": 1.0}],
+        "gas": [{"name": "CO"}, {"name": "O2"}, {"name": "CO2"}],
+        "adsorbates": [{"name": "CO*", "site": "*", "composition": {"C": 1, "O": 1}},
+                       {"name": "O*", "site": "*", "composition": {"O": 1}}],
+        "steps": [{"equation": "CO + * -> CO*", "name": "R1", "reversible": True},
+                  {"equation": "O2 + 2 * -> 2 O*", "name": "R2", "reversible": True},
+                  {"equation": "CO* + O* -> CO2 + 2 *", "name": "R3", "reversible": True}],
+        "activity_basis": "mole_fraction", "gas_constant_J_per_mol_K": 8.314},
+    "free_parameters": [{"name": n, "bounds": [-16.0, 14.0]}
+                        for n in ("k1", "k_1", "k2", "k_2", "k3", "k_3")],
+}
+
+
+def test_equilibrating_the_last_step_of_a_closed_cycle_is_refused_at_the_rewrite():
+    """Steps 1 and 3 equilibrated leave step 2 the only kinetic step of the cycle;
+    equilibrating it too makes the three relations dependent (rank 2 of 3) and the
+    child unintegrable. Refused as a REWRITE, by `apply`, naming the reason -- so the
+    ladder records `rewrite-refused` instead of a refit failure after scoring."""
+    two = network.apply(network.apply(copy.deepcopy(LH3), "equilibrate", (1,)).document,
+                        "equilibrate", (3,)).document
+    with pytest.raises(ValueError, match=r"dependent \(rank 2 of 3\)"):
+        network.apply(two, "equilibrate", (2,))
+    # any two of the three are independent and allowed
+    network.apply(network.apply(copy.deepcopy(LH3), "equilibrate", (2,)).document,
+                  "equilibrate", (3,))

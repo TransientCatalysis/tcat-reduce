@@ -36,11 +36,11 @@ def _plant(store: LocalStore, artifact_id: str, files: dict) -> None:
         store.put(workdir, artifact_id, durability="ephemeral")
 
 
-def _good_run(label="b29-186"):
+def _good_run(label="run-186c"):
     return {"label": label, "temperature_K": 459.15, "constants": ["k1"], "log10_k": [1.0],
-            "log10_scale": -3.8, "residual_sum_of_squares": 1.0, "newton_residual_max": 1e-15,
+            "log10_scale": -4.0, "residual_sum_of_squares": 1.0, "newton_residual_max": 1e-15,
             "jacobian_source": "ad-verified", "geometry": {"flat_directions": [{"k1": 1.0}]},
-            "r_squared": 0.9405, "optimality": 7e-9, "converged": True}
+            "r_squared": 0.94, "optimality": 1e-8, "converged": True}
 
 
 @pytest.fixture
@@ -79,18 +79,18 @@ def test_an_ensemble_whose_provenance_does_not_name_the_spec_at_input_0_is_refus
 
 
 def test_a_parent_with_an_inadmissible_certificate_is_refused(store, tmp_path):
-    bad = _good_run() | {"newton_residual_max": 9.06}
+    bad = _good_run() | {"newton_residual_max": 9.0}
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
     with pytest.raises(ToolError, match="not a solution of the equations"):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
 
 
 def test_a_parent_below_the_r2_floor_is_refused_by_name(store, tmp_path):
-    """tcat-campaign-coox#29: B29 run 4 cold-started to R2 = -0.21 and the ladder
-    accepted rungs relative to that non-fit."""
-    bad = _good_run(label="b29-210") | {"r_squared": -0.208, "optimality": 1e-9}
+    """A measured run once cold-started to a negative R2 and the ladder accepted
+    rungs relative to that non-fit."""
+    bad = _good_run(label="run-210c") | {"r_squared": -0.2, "optimality": 1e-9}
     _plant(store, FIT_ID, {"provenance.json": {"artifact_id": FIT_ID, "inputs": [SPEC_ID]}, "report.json": {"runs": [bad]}})
-    with pytest.raises(ToolError, match=r"b29-210 is not an optimum to reduce: R2 -0.208 is below 0.8"):
+    with pytest.raises(ToolError, match=r"run-210c is not an optimum to reduce: R2 -0.2 is below 0.8"):
         cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder"))
 
 
@@ -154,7 +154,7 @@ def test_the_recomputed_parent_rss_must_agree_with_the_reported_one():
     from tcat_reduce import score
 
     class Run:
-        label = "b29-186"
+        label = "run-186c"
 
     with pytest.raises(score.EvidenceMismatch, match="does not match rebuilt run"):
         score.parent_evidence(None, [Run()], {"runs": [_good_run(label="other")]}, {})
@@ -172,7 +172,7 @@ def test_hashed_parameters_are_present_only_when_given_so_a_dry_run_needs_no_met
 
 def test_every_candidate_row_is_read_from_the_result_objects():
     """No literal move name, verdict or derivation is stamped into a row
-    (CLAUDE.md fragile 48): the writer reads them off the Rewrite and the
+    (a report field is READ, never stamped): the writer reads them off the Rewrite and the
     ScoredCandidate. A source scan holds the writer to that."""
     import ast
     import inspect
@@ -185,3 +185,26 @@ def test_every_candidate_row_is_read_from_the_result_objects():
     for forbidden in ("accepted", "rejected", "equilibrate", "irreversible", "merge",
                       "limit-ladder"):
         assert forbidden not in literals, f"as_row stamps {forbidden!r} as a literal"
+
+
+def test_a_child_fits_row_carries_which_constants_rest_on_the_held_scale():
+    """A child refitted per temperature holds the anchor's scale on every other run;
+    a constant determined only through it is not identifiable there, and the row
+    says which and why rather than leaving a bare False."""
+    from types import SimpleNamespace
+
+    from tcat_reduce import network, score
+
+    rewrite = network.apply(json.loads(PARENT.read_text("utf-8")), "equilibrate", (1,))
+    result = SimpleNamespace(label="run-a", constant_names=("K1", "k2"), log10_k=[1.0, 2.0],
+                             r_squared=0.99, newton_residual_max=1e-12,
+                             jacobian_source="ad-verified", identifiable=[True, False],
+                             conditional_on={"k2": ["log10_scale"]}, multistart_total=2,
+                             multistart_refused=0, geometry={})
+    scored = score.ScoredCandidate(rewrite=rewrite, results=[result], log10_scale=-3.0,
+                                   rss_child=[1.0], ratio=1.0, threshold=1.01,
+                                   verdict="accepted")
+    evidence = SimpleNamespace(rss_reported=[1.0], rss_recomputed=[1.0], rss_total=1.0,
+                               n_eff=[100.0], n_parameters=10)
+    row = score.as_row(scored, evidence, proposed_from={}, direction_scan_result=None)
+    assert row["child_fit"]["runs"][0]["conditional_on"] == {"k2": ["log10_scale"]}

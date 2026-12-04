@@ -49,7 +49,7 @@ from . import network
 
 #: Constant of the `limit-ladder` method, not a parameter: how many candidates
 #: are refitted per rung, flattest direction first. Changing it changes which
-#: reduction wins, which is why it is not a knob (CLAUDE.md fragile 22).
+#: reduction wins, which is why it is not a knob.
 MAX_CANDIDATES = 4
 
 #: Loadings on k_i and k_-i count as "comparable" inside this ratio band.
@@ -242,9 +242,10 @@ SENSITIVITY_CUT = 0.05
 #: Below this the data cannot see a move's direction at all -- it is the float
 #: floor of ||J d||/||d||/sigma_1, not a measurement -- so two moves under it
 #: are TIED, and the tie is broken by what each leaves possible (`winner_key`).
-#: Measured 2026-09-30 on the joint TST parent: equilibrate(5) at 1.5e-14 beat
-#: vanish(CO2*) at 2.3e-14 and, because the grammar writes no species limit
-#: beside an equilibrated step, ended the ladder one rung later.
+#: Measured 2026-09-30 on a joint TST parent: an equilibration beat a species
+#: limit by a difference at the fourteenth decimal and, because the grammar
+#: writes no species limit beside an equilibrated step, ended the ladder one rung
+#: later.
 SENSITIVITY_TIE = 1e-10
 
 #: Among tied moves, the one that keeps the most later moves writable first: a
