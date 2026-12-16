@@ -212,6 +212,73 @@ def _declared(document: dict) -> dict[str, dict]:
     return {p["name"]: p for p in document.get("free_parameters", [])}
 
 
+#: `extensions` key holding the box on the ORIGINAL (structure) parameters that a
+#: joint child's landscape coordinates are the image of. Written by `vanish`; read
+#: by the next rung's `vanish`, whose parent document carries landscape names only.
+INNER_BOUNDS_KEY = "inner_bounds"
+
+
+def _inner_model(document: dict):
+    """The structure model under a joint specification's species limits, with the
+    default box -- the `inner` that `thermo_model.landscape_frame` maps from."""
+    from tcat_kinetics.thermo_model import build as _build_joint
+
+    doc = mech_mod.strip_quasi_steady(document)
+    block = doc["thermodynamics"]
+    return _build_joint(mech_mod.from_document(doc), (), block["gas_parents"],
+                        parameterisation=block["parameterisation"])
+
+
+def inner_bounds(document: dict) -> dict[str, list[float]]:
+    """The box a joint document asserts on its ORIGINAL parameters, by name.
+
+    A document with no species limit declares them directly in `free_parameters`;
+    a landscape child carries them in `extensions.inner_bounds`, because its own
+    `free_parameters` are coordinates that MIX them (a transition state read from
+    its reactants' gas parents), and the image of the box cannot be recovered from
+    the coordinates' interval hulls. A landscape child written before this key
+    existed carries none, and the default box stands, as it always did.
+    """
+    carried = (document.get("extensions") or {}).get(INNER_BOUNDS_KEY)
+    if carried is not None:
+        return {n: [float(b[0]), float(b[1])] for n, b in carried.items()}
+    if document["mechanism"].get("quasi_steady"):
+        return {}
+    return {p["name"]: [float(p["bounds"][0]), float(p["bounds"][1])]
+            for p in document.get("free_parameters", []) if p.get("bounds")}
+
+
+def landscape_boxes(document: dict, bounds: dict) -> tuple[tuple[str, ...], dict]:
+    """A joint quasi-steady document's coordinates and their boxes: the IMAGE of
+    the structure model's box NARROWED BY `bounds` (PI, 2026-09-30: bounds on the
+    original parameters survive onto the reduced ones).
+
+    `thermo_model.landscape_names` maps the DEFAULT box, so before 2026-12-16 a
+    vanish child lost every bound its parent declared -- spec bounds and, since
+    tcat-fit 0.3.0, bounds passed at fit time -- unnoticed because the example
+    specifications declare the defaults.
+    """
+    import dataclasses
+
+    from tcat_kinetics.thermo_model import landscape_frame
+
+    inner = _inner_model(document)
+    lower, upper = np.asarray(inner.lower, dtype=float).copy(), np.asarray(inner.upper, dtype=float).copy()
+    names = list(inner.names)
+    for name, (lo, hi) in bounds.items():
+        if name not in names:
+            # an earlier step move (equilibrate, merge, lump) removed the parameter;
+            # names passed by a user are checked against the model where they enter
+            # (cli._evidence_bounds), never here
+            continue
+        j = names.index(name)
+        lower[j], upper[j] = float(lo), float(hi)
+    inner = dataclasses.replace(inner, lower=lower, upper=upper)
+    frame = landscape_frame(inner, copy.deepcopy(document["mechanism"].get("quasi_steady", [])))
+    return frame["names"], {n: (float(lo), float(hi))
+                            for n, lo, hi in zip(frame["names"], frame["lower"], frame["upper"])}
+
+
 def _strip_lineage(child: dict) -> None:
     """Fields the CALLER owns. The parent's are wrong on the child, and leaving
     them in place would make a child claim its grandparent's derivation."""
@@ -1127,12 +1194,13 @@ def vanish(document: dict, species: str, *, parent_values: dict | None = None) -
         params.append(entry)
     child["free_parameters"] = params
     if is_joint(document):
-        from tcat_kinetics.thermo_model import landscape_names
-
-        names_j, boxes = landscape_names(child)
+        carried = inner_bounds(document)
+        names_j, boxes = landscape_boxes(child, carried)
         child["free_parameters"] = [
             {"name": n, "bounds": list(boxes[n]), "description": _landscape_description(n)}
             for n in names_j if n != "log10_scale"]
+        if carried:
+            child.setdefault("extensions", {})[INNER_BOUNDS_KEY] = carried
     tag = "vacancy" if species == "*" else _safe(species).lower().strip("_")
     child["spec_id"] = f"{document['spec_id']}-vanish-{tag}"
     child["name"] = (f"{document.get('name', document['spec_id'])}; "

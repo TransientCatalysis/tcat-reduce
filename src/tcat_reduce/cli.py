@@ -222,6 +222,74 @@ def _load_evidence(ctx: RunContext, parent_document: dict):
     return record, report, ensemble
 
 
+def _evidence_bounds(parent_document: dict, record: dict, report: dict, joint: bool):
+    """Narrow the parent by the bounds its evidence fit was given at fit time.
+
+    tcat-fit's joint paths read a hashed `bounds` (contract 0.11.0): a physical
+    prior passed per fit, which may only narrow the specification's box. The
+    evidence's optimum, its flat directions and every reachability verdict are
+    statements about THAT box, so the parent the ladder reduces is the
+    specification narrowed by it, and each child carries the image of the
+    narrowed box (PI, 2026-12-16; the 2026-09-30 rule, bounds survive onto
+    reduced parameters, applied to a fit-time prior). The minted child therefore
+    declares the derived box, and its derivation says which bounds came from the
+    fit, so a refit of the child cannot leave the region it was reduced in.
+
+    Returns ``(document, applied)``; ``applied`` maps each name to
+    ``{"specification": [lo, hi], "passed": [lo, hi]}`` as the fit reported it.
+    """
+    raw = (record.get("parameters") or {}).get("bounds")
+    reported = report.get("bounds_passed") or {}
+    if raw is None:
+        if reported:
+            raise ToolError(
+                "the evidence fit's report carries bounds_passed but its provenance records no "
+                "`bounds` parameter; the two disagree about what was fitted. Refit the parent.")
+        return parent_document, {}
+    if not joint:
+        raise ToolError(
+            "the evidence fit records `bounds`, which tcat-fit reads only on its joint paths; "
+            "a per-temperature fit carrying it is not one this toolchain produced.")
+    passed = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    if sorted(passed) != sorted(reported) or any(
+            [float(v) for v in passed[n]] != [float(v) for v in reported[n]["passed"]] for n in passed):
+        raise ToolError(
+            f"the evidence fit's provenance records bounds {passed} but its report applied "
+            f"{ {n: e.get('passed') for n, e in reported.items()} }; refit the parent.")
+    from tcat_kinetics.thermo_model import build_from_spec
+
+    model = build_from_spec(mech_mod.from_document(parent_document), ())
+    names = list(model.names)
+    document = json.loads(json.dumps(parent_document))
+    declared = {p["name"]: p for p in document.setdefault("free_parameters", [])}
+    applied = {}
+    for name, (lo, hi) in passed.items():
+        if name not in names:
+            raise ToolError(f"the evidence fit's bounds name {name!r}, which is not a parameter "
+                            f"of {parent_document.get('spec_id')}: {names}")
+        j = names.index(name)
+        spec_lo, spec_hi = float(model.lower[j]), float(model.upper[j])
+        if float(lo) < spec_lo or float(hi) > spec_hi:
+            raise ToolError(
+                f"the evidence fit's bounds for {name!r} [{lo}, {hi}] reach outside "
+                f"{parent_document.get('spec_id')}'s box [{spec_lo}, {spec_hi}] as this "
+                "toolchain builds it; a passed bound only narrows.")
+        entry = declared.get(name)
+        if entry is None:
+            entry = {"name": name, "description": f"{name}: box passed at fit time to the evidence fit"}
+            document["free_parameters"].append(entry)
+            declared[name] = entry
+        entry["bounds"] = [float(lo), float(hi)]
+        applied[name] = {"specification": [spec_lo, spec_hi], "passed": [float(lo), float(hi)]}
+    if document["mechanism"].get("quasi_steady"):
+        # a landscape input: its original parameters' box lives in extensions, and a
+        # name passed to the fit is a landscape coordinate, carried by free_parameters
+        inner = network.inner_bounds(document)
+        if inner:
+            document.setdefault("extensions", {})[network.INNER_BOUNDS_KEY] = inner
+    return document, applied
+
+
 #: The model-spec schema version the rewrites write against (network, qss).
 CHILD_SCHEMA_VERSION = "0.6.0"
 
@@ -241,6 +309,12 @@ def _reduce(ctx: RunContext) -> None:
             "quasi-equilibrated steps are integrated today. The bed is a named follow-up.")
     joint = spec_thermodynamics(parent) is not None
     record, report, _ensemble = _load_evidence(ctx, parent_document)
+    parent_document, bounds_applied = _evidence_bounds(parent_document, record, report, joint)
+    if bounds_applied:
+        parent = mech_mod.from_document(parent_document)
+        ctx.log("parent narrowed by the evidence fit's passed bounds: " + ", ".join(
+            f"{n} {a['passed']} (specification {a['specification']})"
+            for n, a in bounds_applied.items()))
     if joint != ("runs" not in report):
         raise ToolError(
             f"{parent.spec_id} {'carries' if joint else 'has no'} thermodynamics block but the "
@@ -465,6 +539,10 @@ def _reduce(ctx: RunContext) -> None:
     emitted = emitted_rung(rungs)
     final = rungs[emitted]
     child_document = emitted_child_document(rungs, emitted, ctx.inputs[0], ctx.artifact_id)
+    if bounds_applied:
+        child_document["derivation"] += (
+            "; boxes derived from the evidence fit's passed bounds "
+            + ", ".join(f"{n} {a['passed']}" for n, a in bounds_applied.items()))
 
     from tcat_data import validate_model_spec
 
@@ -503,6 +581,7 @@ def _reduce(ctx: RunContext) -> None:
         "parent_artifact": ctx.inputs[0],
         "evidence_artifact": ctx.inputs[1],
         "settings": settings,
+        **({"bounds_passed": bounds_applied} if bounds_applied else {}),
         "level": score.LEVEL,
         "score_multistart": score.SCORE_MULTISTART,
         "max_candidates": propose.MAX_CANDIDATES,
