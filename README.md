@@ -43,7 +43,16 @@ accepted child must be reproduced by the parent pushed along the limit as far as
 and linear constraints allow (`score.reachability`, a linear programme; a joint species limit
 maximises free-energy progress). A child fitting better than any bounded parent is refused as
 `unreachable`. Bounds on quantities a limit leaves fixed carry onto the child exactly, and so
-do the parent's linear constraints (the joint model's reverse barriers).
+do the parent's linear constraints (the joint model's reverse barriers). A joint child's
+landscape coordinates are boxed by the image of the parent's box on the ORIGINAL parameters,
+which the child carries in `extensions.inner_bounds` so the next rung reads it.
+
+**Bounds passed to the evidence fit.** A joint fit given `--param bounds=...` (tcat-fit
+0.3.0+) was optimised in a narrower box than its specification declares. The ladder reduces
+that narrowed parent: the bounds are read from the fit's provenance, checked against its
+report's `bounds_passed`, and carried onto every child as above. The emitted child declares
+the derived box, its `derivation` names the passed bounds, and `reduce-report.json` records
+them under `bounds_passed`, so a refit of the child stays inside the region it was reduced in.
 
 **Two parameterisations.** On a per-temperature fit the moves act on rate constants and the
 gate pools the runs. On a joint (thermodynamically consistent) fit the same moves act on the
