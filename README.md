@@ -91,8 +91,9 @@ src/tcat_reduce/readout.py   a reduced joint model read as an energy landscape
 src/tcat_reduce/cli.py       the conforming shell
 ```
 
-`LEVEL = 0.95`, `SCORE_MULTISTART = 1` and `MAX_CANDIDATES = 4` are constants of the method
-name, not knobs (a different level is a different procedure).
+`LEVEL = 0.95` and `SCORE_MULTISTART = 1` are constants of the method name, not knobs (a
+different level is a different procedure). How many proposed limits each rung refits is the
+hashed `max_candidates` parameter (contract 0.13.0); absent, it is `MAX_CANDIDATES = 4`.
 
 ## Install and check
 

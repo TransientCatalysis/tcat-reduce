@@ -67,6 +67,7 @@ def test_our_hashed_parameters_match_the_declaration():
     parser = REDUCE.build_parser()
     args = parser.parse_args(["--in", "spec-x-2026-01-01-abcdef", "--in", "fit-x-2026-01-01-abcdef",
                               "--method", "limit-ladder", "--target-parameters", "4",
-                              "--step-tolerance", "0.001", "--dry-run"])
+                              "--step-tolerance", "0.001", "--max-candidates", "4",
+                              "--dry-run"])
     implemented = set(REDUCE.hashed_parameters(args, {}))
     assert declared == implemented, (declared, implemented)

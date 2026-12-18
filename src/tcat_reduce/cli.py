@@ -75,10 +75,13 @@ def _reduce_arguments(p: argparse.ArgumentParser) -> None:
                         "absent means one step")
     p.add_argument("--step-tolerance", type=float, default=None,
                    help="geodesic tolerance; read by `mbam` only and refused otherwise")
+    p.add_argument("--max-candidates", type=int, default=None,
+                   help="how many proposed limits are refitted per rung, least sensitive first; "
+                        f"absent means {propose.MAX_CANDIDATES}")
 
 
 def _reduce_hashed(args, params: dict) -> dict:
-    """The declaration's three hashed parameters, each only when given.
+    """The declaration's four hashed parameters, each only when given.
 
     `method` has no default -- two procedures reducing one parent are different
     claims -- so it is hashed when present and its absence is refused at run
@@ -86,6 +89,9 @@ def _reduce_hashed(args, params: dict) -> dict:
     bounds the answer. `step_tolerance` is declared hashed and is READ by the
     geodesic method alone; under `limit-ladder` a value would be hashed and
     ignored, which the hashed-parameter rule forbids, so the run refuses it.
+    `max_candidates` decides which limits are tested, so it changes the answer;
+    absent, the ladder refits `propose.MAX_CANDIDATES` per rung and the id is
+    the one every reduction before contract 0.13.0 was minted under.
     """
     out = dict(params)
     if args.method is not None:
@@ -98,6 +104,10 @@ def _reduce_hashed(args, params: dict) -> dict:
         out["target_parameters"] = int(out["target_parameters"])
     if "step_tolerance" in out:
         out["step_tolerance"] = float(out["step_tolerance"])
+    if args.max_candidates is not None:
+        out.setdefault("max_candidates", args.max_candidates)
+    if "max_candidates" in out:
+        out["max_candidates"] = int(out["max_candidates"])
     return out
 
 
@@ -140,6 +150,9 @@ def _require_method(ctx: RunContext) -> str:
         raise ToolError(
             "step_tolerance is a geodesic tolerance read by `mbam` alone; under "
             f"{METHOD!r} it would enter the id and change nothing: a hashed parameter must be read. Drop it.")
+    cap = ctx.parameters.get("max_candidates")
+    if cap is not None and (int(cap) != float(cap) or int(cap) < 1):
+        raise ToolError(f"max_candidates must be a whole number of at least 1, not {cap!r}")
     return method
 
 
@@ -337,6 +350,8 @@ def _reduce(ctx: RunContext) -> None:
 
     target = ctx.parameters.get("target_parameters")
     target = int(target) if target is not None else None
+    cap = ctx.parameters.get("max_candidates")
+    max_candidates = int(cap) if cap is not None else propose.MAX_CANDIDATES
     rungs = []
     document = parent_document
     stop_reason = "one step (no target_parameters)"
@@ -345,7 +360,7 @@ def _reduce(ctx: RunContext) -> None:
         # limit direction at the parent's optimum (rotation-invariant over the
         # null space; the loadings reading is kept for the report only).
         candidates, ranking, unsupported = propose.candidates_from_evidence(
-            document, evidence, report)
+            document, evidence, report, max_candidates=max_candidates)
         ctx.log("move sensitivities (||J d||/||d||/sigma_1; proposed below "
                 f"{propose.SENSITIVITY_CUT}): "
                 + ", ".join(f"{r['move']}{tuple(r['steps'])}={r['sensitivity']:.3g}"
@@ -584,7 +599,7 @@ def _reduce(ctx: RunContext) -> None:
         **({"bounds_passed": bounds_applied} if bounds_applied else {}),
         "level": score.LEVEL,
         "score_multistart": score.SCORE_MULTISTART,
-        "max_candidates": propose.MAX_CANDIDATES,
+        "max_candidates": max_candidates,
         "target_parameters": target,
         "stop_reason": stop_reason,
         "rungs": rungs,

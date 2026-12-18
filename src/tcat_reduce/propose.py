@@ -47,9 +47,13 @@ import numpy as np
 
 from . import network
 
-#: Constant of the `limit-ladder` method, not a parameter: how many candidates
-#: are refitted per rung, flattest direction first. Changing it changes which
-#: reduction wins, which is why it is not a knob.
+#: How many candidates are refitted per rung, flattest direction first, when the
+#: run does not say. Changing it changes which reduction wins, so a value other
+#: than this one is the hashed `max_candidates` parameter (contract 0.13.0, PI
+#: 2026-12-18), never an edit here: editing this constant would change what every
+#: id minted without the parameter means. The PI made it an argument after a Pd
+#: ladder ranked `equilibrate(3)` seventh of nine proposed moves and four
+#: candidates never reached it.
 MAX_CANDIDATES = 4
 
 #: Loadings on k_i and k_-i count as "comparable" inside this ratio band.

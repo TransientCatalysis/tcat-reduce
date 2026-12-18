@@ -168,6 +168,19 @@ def test_hashed_parameters_are_present_only_when_given_so_a_dry_run_needs_no_met
                               "--target-parameters", "6"])
     assert cli._reduce_hashed(args, {}) == {"method": "limit-ladder", "target_parameters": 6}
     assert cli._reduce_hashed(args, {"target_parameters": "5"})["target_parameters"] == 5
+    # Absent, max_candidates is not hashed: every id minted before it existed is unchanged.
+    assert "max_candidates" not in cli._reduce_hashed(args, {})
+    args = parser.parse_args(["--in", SPEC_ID, "--in", FIT_ID, "--method", "limit-ladder",
+                              "--max-candidates", "9"])
+    assert cli._reduce_hashed(args, {}) == {"method": "limit-ladder", "max_candidates": 9}
+    assert cli._reduce_hashed(args, {"max_candidates": "8"})["max_candidates"] == 8
+
+
+def test_max_candidates_below_one_or_fractional_is_refused(store, tmp_path):
+    for bad in (0, -2, 2.5):
+        with pytest.raises(ToolError, match="max_candidates must be a whole number"):
+            cli._reduce(_ctx(store, tmp_path, [SPEC_ID, FIT_ID], method="limit-ladder",
+                             max_candidates=bad))
 
 
 def test_every_candidate_row_is_read_from_the_result_objects():

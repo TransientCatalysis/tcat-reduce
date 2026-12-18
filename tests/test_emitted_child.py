@@ -129,7 +129,8 @@ def _plant(store: LocalStore, artifact_id: str, files: dict, inputs=()) -> None:
         store.put(workdir, artifact_id, durability="ephemeral")
 
 
-def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=None):
+def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=None,
+                         max_candidates=None, seen=None):
     """`cli._reduce` end to end with the scoring scripted: rung n proposes one
     equilibration and the gate returns `verdicts[n]`. Everything else is the
     tool's own code: the loop, the rewrites, the emitted files. With
@@ -148,7 +149,9 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=No
                                runs=[None], log10_scale=[-4.0], rss_total=1.0)
     calls = {"rung": 0}
 
-    def candidates(document, _evidence, _report):
+    def candidates(document, _evidence, _report, *, max_candidates):
+        if seen is not None:
+            seen.append(max_candidates)
         move, steps = moves[calls["rung"]]
         proposed = {"direction": {}, "sensitivity": 1e-7}
         ranking = [{"move": move, "steps": list(steps), "sensitivity": 1e-7, "proposed": True}]
@@ -197,6 +200,8 @@ def _run_scripted_ladder(tmp_path, monkeypatch, verdicts, target, guarded_rss=No
     parameters = {"method": "limit-ladder"}
     if target is not None:
         parameters["target_parameters"] = target
+    if max_candidates is not None:
+        parameters["max_candidates"] = max_candidates
     cli._reduce(RunContext(artifact_id=RED_ID, workdir=workdir, inputs=[SPEC_ID, FIT_ID],
                            parameters=parameters, durability="ephemeral", store=store, args=None))
     return (json.loads((workdir / "model-spec.json").read_text("utf-8")),
@@ -278,3 +283,18 @@ def test_a_winner_whose_guarded_refit_misses_the_threshold_is_reported_rejected_
     assert chosen["ratio"] == pytest.approx(1.2) and chosen["verdict"] == "rejected"
     assert report["child_verdict"] == "rejected" and report["accepted_rungs"] == 0
     assert report["stop_reason"] == "the best candidate of rung 1 was rejected"
+
+
+def test_max_candidates_reaches_the_proposer_on_every_rung_and_is_reported(tmp_path, monkeypatch):
+    """A hashed parameter must be READ: the value passed is the cap every rung's
+    proposer receives, and the report carries the value used, not the constant."""
+    seen = []
+    _, report = _run_scripted_ladder(tmp_path, monkeypatch, ["accepted", "rejected"], target=3,
+                                     max_candidates=7, seen=seen)
+    assert seen == [7, 7] and report["max_candidates"] == 7
+
+
+def test_absent_max_candidates_is_the_methods_four(tmp_path, monkeypatch):
+    seen = []
+    _, report = _run_scripted_ladder(tmp_path, monkeypatch, ["rejected"], target=None, seen=seen)
+    assert seen == [propose.MAX_CANDIDATES] == [4] and report["max_candidates"] == 4
